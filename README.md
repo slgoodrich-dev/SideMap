@@ -1,0 +1,63 @@
+# SideMap
+
+Feeds the SideMap app, which draws your map on a side monitor while the game stays fullscreen. For the WoW: Forever client.
+
+## Use
+
+The addon draws a thin strip of colored blocks along the top edge, in the top left corner, ten times a second. The SideMap app (`SideMapApp`, Windows) reads the strip off the screen and draws the map with your arrow, Questie's pins on every map, and the quest each pin belongs to when you hover it. Nothing goes from the app back into the game.
+
+- `/sidemap` hides or shows the strip. While it's hidden, the app loses you.
+- `/sidemap info` prints what the strip is sending: map, position, facing, flags, your map's pins and tips, and how many pins there are on how many maps.
+
+Alt+Z doesn't hide the strip.
+
+## What the strip sends
+
+91 blocks, each 4x4 physical pixels (364 px across):
+
+- 4 sync blocks: white, black, white, black.
+- 4 calibration grays: 0, 85, 170, 255.
+- 83 data blocks, 2 bits per color channel. They carry 62 bytes, plus 2 zero bits:
+  - version (5)
+  - a counter
+  - your map ID (2 bytes)
+  - x and y (2 bytes each, 0 to 65535)
+  - facing (256ths of a turn)
+  - flags
+  - the map this update's pins are on (2 bytes): yours or any other
+  - that map's pin set number, index of the first pin here (2 bytes), pins in the set (2 bytes)
+  - three pins, 8 bytes each: x (2), y (2), Questie's icon number with the overlay in the top 2 bits, color as 5-6-5 bits, tip number
+  - tip header: tip number, tips in the set, part number and part count (4 bits each), stamp
+  - 16 bytes of tip text, UTF-8, the last part padded with zeros
+  - a Fletcher-style checksum
+
+Every map Questie has pins on gets its own pin set, so the app can show other zones too. Each update is about one map: your map while it has something new (a new set, a changed tip), then any other map with something new, one at a time; with nothing new anywhere, your map every other update and the other maps in turn. A map you walk into is sent whole again first.
+
+The pins go round three at a time, so your map's 60 pins take 2 seconds to arrive, and every map's pins come within a minute or two. Your map's pins are reread every half second, every map's every 2 seconds. Blizzard's markers on other maps are asked for 4 maps at a time. A map whose pins are all gone gets an empty set, so the app clears it.
+
+A map carries up to 1000 pins and 255 tips. The Barrens alone has over 255 pins: two loot objectives there have about 100 spots each. Over 1000, the busiest objectives are thinned evenly through their spots, so no quest loses its pins. Over 255 tips, the quests past the 255th by key lose theirs.
+
+Each pin points at a tip: its quest's name, then a line break and its progress line for an objective, like "1/10 Boar Meat". The progress line is the game's own, or Questie's count and description when the game has none. All the spots of one objective share a tip. Tips go 16 bytes per update, round and round; when one changes, it goes next, with a new stamp. So progress reaches the app within a second, and after a zone change a busy map's tips take 5 to 10 seconds. A tip is at most 240 bytes, cut between letters.
+
+Flags: 1 in combat, 2 dead, 4 in an instance, 8 no position, 16 position hidden by the game, 32 no facing, 64 Questie not found.
+
+Pin icons are Questie's `ICON_TYPE` numbers (1-24). 62 and 63 are Blizzard's marker for an unfinished and a finished quest. Overlays: 1 a bag (started by an item), 2 a cog (started by an object).
+
+## Limits
+
+- Townsfolk pins from Questie's menu (vendors, trainers) aren't sent yet. They use game textures the app can't load.
+- Inside instances the game gives no position, so the app shows that you're in an instance.
+- The strip has to be visible. Loading screens and full-screen cinematics hide it, and the app marks the map as stale.
+- Colors arrive up to 8 off on Forever, which is why it uses only four levels per channel.
+
+## Install
+
+Run `install.sh` with the game closed. It also removes `SideMapProbe`, the strip test's addon, which draws in the same corner.
+
+## Tests
+
+From the addon folder: `lua tests/harness.lua`
+
+## License
+
+MIT
