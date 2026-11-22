@@ -5,5 +5,6 @@
 ## Version: 0.1.0
 ## IconTexture: Interface\Icons\INV_Misc_Map_01
 ## SavedVariables: SideMapDB
+## SavedVariablesPerCharacter: SideMapCharDB
 
 SideMap.lua

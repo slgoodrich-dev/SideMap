@@ -75,7 +75,12 @@ local function Load(client)
     end
     _G.GetPhysicalScreenSize = function() return 3840, world.height end
     _G.InCombatLockdown = function() return world.combat == true end
-    _G.UnitIsDeadOrGhost = function() return world.dead == true end
+    _G.UnitIsDeadOrGhost = function() return world.dead == true or world.ghost == true end
+    _G.UnitIsGhost = function() return world.ghost == true end
+    _G.C_DeathInfo = { GetCorpseMapPosition = function(map)
+        local at = world.corpse and world.corpse[map]
+        if at then return { x = at[1], y = at[2] } end
+    end }
     _G.IsInInstance = function() return world.instance == true end
     _G.C_Map = {
         GetBestMapForUnit = function() return world.map end,
@@ -84,6 +89,10 @@ local function Load(client)
             return { GetXY = function() return world.x, world.y end }
         end,
         GetMapChildrenInfo = function() return world.children end,
+        HasUserWaypoint = function() return world.waypoint ~= nil end,
+        GetUserWaypoint = function() return world.waypoint end,
+        GetMapInfo = function(map) return { mapID = map, parentMapID = world.parents and world.parents[map] or 0 } end,
+        GetMapInfoAtPosition = function(map) return world.zoneAt and world.zoneAt[map] and { mapID = world.zoneAt[map] } end,
     }
     _G.C_QuestLog = {
         GetQuestsOnMap = function(map) return world.onMap[map] or {} end,
@@ -107,6 +116,12 @@ local function Load(client)
     _G.unpack = table.unpack
     _G.SlashCmdList = {}
     _G.SideMapDB = world.saved
+    _G.SideMapCharDB = world.charSaved
+    _G.UnitFactionGroup = function() return world.faction or "Horde" end
+    _G.C_TaxiMap = { GetTaxiNodesForMap = function(map) return world.taxis and world.taxis[map] or {} end }
+    _G.NumTaxiNodes = function() return #(world.taxiMap or {}) end
+    _G.TaxiNodeName = function(i) return world.taxiMap[i][1] end
+    _G.TaxiNodeGetType = function(i) return world.taxiMap[i][2] end
     _G.Questie = world.usedIcons and { usedIcons = world.usedIcons } or nil
     dofile("SideMap.lua")
     frame.scripts.OnEvent(frame, "ADDON_LOADED", "SideMap")
@@ -466,6 +481,116 @@ check("the thinned objective keeps its spread", wide > 50, true)
 local set = last.set
 for _ = 1, 10 do Tick(frame, 0.6) end
 check("thinning the same way every time keeps the set", Next(frame, 1413).set, set)
+
+-- Your corpse, while you're a ghost
+frame = Load({ map = 1413, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} }, ghost = true,
+    corpse = { [1413] = { 0.47, 0.31 } } })
+all, last = Collect(frame, 1413)
+check("a ghost's corpse is a pin on its map", all[0] and all[0].icon, 31)
+check("where the game says it is", all[0] and Near(all[0].x, 47, 0.002), true)
+check("its tip", CollectTips(frame, 1413)[0], "Your corpse")
+world.ghost = false
+Tick(frame, 0.6)
+check("alive again: no corpse", Next(frame, 1413, 0.1).count, 0)
+
+-- A corpse in the next zone: the game gives it on the continent, and it goes on the zone there
+frame = Load({ map = 1411, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} }, ghost = true,
+    parents = { [1411] = 1414 }, corpse = { [1414] = { 0.45, 0.5 }, [1413] = { 0.6, 0.2 } }, zoneAt = { [1414] = 1413 } })
+all = Collect(frame, 1413)
+check("a corpse in the next zone goes on that zone", all[0] and Near(all[0].y, 20, 0.002), true)
+
+-- No place from the game: where you died
+frame = Load({ map = 1413, x = 0.25, y = 0.75, facing = 0, questie = { questIdFrames = {} } })
+frame.scripts.OnEvent(frame, "PLAYER_DEAD")
+world.ghost, world.x, world.y = true, 0.6, 0.6
+all = Collect(frame, 1413)
+check("with no place from the game, the corpse is where you died", all[0] and Near(all[0].x, 25, 0.01), true)
+
+-- Townsfolk: Questie's vendor, trainer, flight master ... pins, as QuestieMap:DrawManualIcon leaves them
+local function TownsfolkPin(typ, id, map, x, y, icon, title, options)
+    options = options or {}
+    pinCount = pinCount + 1
+    local name = "QuestieFrame" .. pinCount
+    _G[name] = { data = { id = id, Icon = icon, Type = "manual", spawnType = options.spawnType or "monster",
+        Name = "npc " .. id, ManualTooltipData = { Title = title } }, x = x, y = y, UiMapID = map,
+        hidden = options.hidden, isManualIcon = true, texture = { r = 1, g = 1, b = 1 } }
+    local frames = world.questie.manualFrames
+    frames[typ] = frames[typ] or {}
+    frames[typ][id] = frames[typ][id] or {}
+    table.insert(frames[typ][id], name)
+end
+frame = Load({ map = 1454, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {}, manualFrames = {} } })
+TownsfolkPin("Flight Master", 3310, 1454, 45, 63, "Interface\\Minimap\\tracking\\flightmaster",
+    "|cFFFFFFFFDoras|r (Wind Rider Master)")
+TownsfolkPin("Bags", 3314, 1454, 50, 70, 133634, "|cFFFFFFFFUrtharo|r (Weapon Merchant)")
+TownsfolkPin("Meeting Stones", 178884, 1454, 60, 40, "Interface\\AddOns\\Questie\\Icons\\mstone.blp", "Meeting Stone",
+    { spawnType = "object" })
+TownsfolkPin("Repair", 3315, 1454, 55, 55, "Interface\\Minimap\\tracking\\repair", "Hidden (Armorer)", { hidden = true })
+TownsfolkPin("Odd", 3316, 1454, 52, 52, { atlas = true }, "Odd (Kind)")  -- a picture the app couldn't find
+local pictures = CollectTips(frame, 65534)
+local list = {}
+for i = 0, 10 do list[#list + 1] = pictures[i] end
+check("the pictures go out in order: the flight master's and the map pin's always, then those in use",
+    table.concat(list, " | "), "a:flightmaster | a:waypoint-mappin-untracked | "
+    .. "f:133634 | g:Interface\\Minimap\\tracking\\flightmaster | q:mstone")
+local function IconOf(picture)
+    for i, p in pairs(pictures) do if p == picture then return 32 + i end end
+end
+all, last = Collect(frame, 1454)
+check("three townsfolk pins: not the hidden one, nor one with no picture", last.count, 3)
+local byPicture = {}
+for i = 0, last.count - 1 do byPicture[all[i].icon] = all[i] end
+local doras = byPicture[IconOf("g:Interface\\Minimap\\tracking\\flightmaster")]
+check("a pin points at its picture: 32 and up", doras ~= nil and Near(doras.x, 45, 0.002), true)
+texts = CollectTips(frame, 1454)
+check("a townsfolk tip is the name, then the role", doras and texts[doras.tip], "Doras\nWind Rider Master")
+check("one with no role is its title alone", texts[byPicture[IconOf("q:mstone")].tip], "Meeting Stone")
+
+-- Flight points: your faction's and the neutral ones, learned as this character's flight masters list them
+frame = Load({ map = 1413, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} }, faction = "Horde",
+    taxis = { [1413] = {
+        { nodeID = 25, name = "Crossroads, The Barrens", position = { x = 0.516, y = 0.303 }, faction = 1,
+          atlasName = "TaxiNode_Continent_Horde" },
+        { nodeID = 80, name = "Ratchet, The Barrens", position = { x = 0.631, y = 0.371 }, faction = 0, atlasName = "" },
+        { nodeID = 99, name = "Alliance Camp, The Barrens", position = { x = 0.3, y = 0.3 }, faction = 2 },
+        { nodeID = 98, name = "zzOLD Test, The Barrens", position = { x = 0.4, y = 0.4 }, faction = 0 },
+        { nodeID = 97, name = "Off the Map", position = { x = 1.4, y = 0.4 }, faction = 0 },
+    } } })
+pictures = CollectTips(frame, 65534)
+all, last = Collect(frame, 1413)
+check("your faction's flight points and the neutral ones, not the other side's, a test one or one off the map",
+    last.count, 2)
+texts = CollectTips(frame, 1413)
+local crossroads
+for i = 0, last.count - 1 do if Near(all[i].x, 51.6, 0.01) then crossroads = all[i] end end
+check("a flight point uses the picture the game names for it", crossroads and crossroads.icon,
+    IconOf("a:TaxiNode_Continent_Horde"))
+local ratchetPin
+for i = 0, last.count - 1 do if Near(all[i].x, 63.1, 0.01) then ratchetPin = all[i] end end
+check("one that names none, the flight master's", ratchetPin and ratchetPin.icon, IconOf("a:flightmaster"))
+check("before any flight master, none is marked unlearned", texts[crossroads.tip], "Crossroads, The Barrens\nFlight point")
+world.taxiMap = { { "Crossroads, The Barrens", "CURRENT" }, { "Ratchet, The Barrens", "DISTANT" } }
+frame.scripts.OnEvent(frame, "TAXIMAP_OPENED")
+check("a flight master's learned ones are kept for the character", SideMapCharDB.flights["Crossroads, The Barrens"], true)
+check("a distant one isn't learned", SideMapCharDB.flights["Ratchet, The Barrens"], nil)
+for _ = 1, 4 do Tick(frame, 0.6) end
+texts = CollectTips(frame, 1413)
+local ratchetTip
+for _, t in pairs(texts) do if t:find("^Ratchet") then ratchetTip = t end end
+check("then the rest are marked unlearned", ratchetTip, "Ratchet, The Barrens\nFlight point, not learned")
+all, last = Collect(frame, 1413)
+local ratchet
+for i = 0, last.count - 1 do if Near(all[i].x, 63.1, 0.01) then ratchet = all[i] end end
+check("and drawn gray", ratchet and ratchet.r, 14)
+
+-- Your map pin
+frame = Load({ map = 1413, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} },
+    waypoint = { uiMapID = 1413, position = { x = 0.47, y = 0.62 } } })
+pictures = CollectTips(frame, 65534)
+all = Collect(frame, 1413)
+check("your map pin is a pin", all[0] and all[0].icon, IconOf("a:waypoint-mappin-untracked"))
+check("where you put it", all[0] and Near(all[0].y, 62, 0.002), true)
+check("its tip", CollectTips(frame, 1413)[0], "Map pin")
 
 -- Questie's pin pictures, as your Questie options set them, go out under 65535 for the app to draw the same
 frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} }, usedIcons = {

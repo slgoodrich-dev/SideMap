@@ -20,6 +20,7 @@ local FULL_EVERY = 4 -- every 4th reread takes in every map, so other maps are a
 local MARKER_MAPS = 4 -- maps whose Blizzard markers each full reread asks the game for, in turn
 local AZEROTH = 947 -- the world map, whose maps are the ones asked about for Blizzard's markers
 local ICONS = 65535 -- no map: the number Questie's pin pictures go out under, as if they were a map's tips
+local PICTURES = 65534 -- no map either: the pictures Questie's townsfolk pins use, in their numbered order
 local VERSION = 5 -- the strip's layout, so the app can tell when it's talking to an addon it doesn't know
 local LEVELS = { 0, 85, 170, 255 } -- 2 bits per color channel: colors arrive up to 8 off on Forever, these survive it
 local SYNC = { { 255, 255, 255 }, { 0, 0, 0 }, { 255, 255, 255 }, { 0, 0, 0 } } -- the app finds the strip by this
@@ -47,6 +48,9 @@ local NO_QUESTIE = 64 -- Questie isn't loaded, or keeps its pins somewhere this 
 -- Pin kinds beyond Questie's own icon numbers (1-24, Questie.ICON_TYPE_*)
 local BLIZZARD_MARKER = 62 -- a quest Questie has no pins for here, at Blizzard's marker
 local BLIZZARD_MARKER_DONE = 63
+local TOWNSFOLK = 32 -- 32-61: one of Questie's townsfolk pins (vendors, trainers ...), drawn with picture n - 32
+local TOWNSFOLK_PICTURES = 30
+local CORPSE = 31 -- your corpse, while you're a ghost
 local LOOT_OVERLAY, OBJECT_OVERLAY = 1, 2 -- the small bag or cog Questie puts on quests started by an item or object
 
 -- SideMapDB, set up when the game hands over the saved variables (ADDON_LOADED):
@@ -152,6 +156,16 @@ local readMap = -1 -- your map at the last read: a new one is read straight away
 local known -- every map under Azeroth, for Blizzard's markers; read once
 local markerNext = 0 -- where the round of reading Blizzard's markers on other maps is
 local markers = {} -- map ID = Blizzard's quest markers there, as last read
+local diedAt -- where you last died ({ map, x, y }), for when the game gives no place for your corpse
+local taxis = {} -- map ID = the flight points the game lists there, as last read
+local charDb -- SideMapCharDB: flights = { [flight point's name] = true } this character's flight masters listed as learned
+-- The game's pictures for your map pin and a flight point that names none (atlases): always in the pictures list.
+-- A flight point's own is the atlas the game names for it, as EllesmereUI's Map Markers draws it.
+local MAP_PIN_PICTURE = "a:waypoint-mappin-untracked"
+local FLIGHT_PICTURE = "a:flightmaster"
+local LEARNED = { CURRENT = true, REACHABLE = true, UNREACHABLE = true } -- a flight master's kinds of learned node
+local pictures = { list = {}, number = {} } -- the townsfolk pins' pictures, as of the last full pass: in order, and
+                                            -- each one's number
 
 -- One of Questie's modules, or nil when Questie isn't loaded.
 local function QuestieModule(name)
@@ -265,7 +279,82 @@ local function Overlay(data)
     return 0
 end
 
+-- A townsfolk pin's picture, as the app finds it: "q:<name>" from Questie's Icons folder, "g:<path>" a game texture
+-- ("Interface\Minimap\tracking\flightmaster"), "f:<number>" a game file by ID. Nil for anything else.
+local function Picture(icon)
+    if type(icon) == "number" then return "f:" .. icon end
+    if type(icon) ~= "string" then return nil end
+    local own = icon:match("[Qq]uestie[\\/][Ii]cons[\\/]([%w_]+)%.%a+$")
+    if own then return "q:" .. own end
+    if icon:match("^[Ii]nterface[\\/][%w_\\/%-]+$") then return "g:" .. icon end
+    return nil
+end
+
+-- A townsfolk pin's tip: the name, then the role Questie gives it ("Doras (Wind Rider Master)").
+local function TownsfolkText(data)
+    local tip = type(data.ManualTooltipData) == "table" and data.ManualTooltipData.Title or data.Name
+    local title = Plain(tip)
+    local name, role = title:match("^(.-) %((.+)%)$")
+    return TipText(name or title, role or "")
+end
+
 -- Every map under Azeroth, for reading Blizzard's markers on maps you aren't on.
+-- A flight point's picture: the atlas the game names for it, or the flight master's.
+local function FlightPicture(node)
+    local atlas = node.atlasName
+    if type(atlas) == "string" and not Secret(atlas) and atlas:match("^[%w_%-!%.]+$") then return "a:" .. atlas end
+    return FLIGHT_PICTURE
+end
+
+-- A position the game hands over: a table with x and y (or GetXY), as 0 to 1; nil for anything else.
+local function Position(at)
+    if type(at) ~= "table" then return nil end
+    local x, y = at.x, at.y
+    if (x == nil or y == nil) and type(at.GetXY) == "function" then x, y = at:GetXY() end
+    if type(x) == "number" and type(y) == "number" and not Secret(x) and not Secret(y) then return x, y end
+end
+
+local function CorpseOn(map)
+    local ok, a, b = pcall(C_DeathInfo.GetCorpseMapPosition, map)
+    if not ok then return nil end
+    local x, y
+    if type(a) == "table" then -- a position (x, y), as a rule
+        x, y = a.x, a.y
+        if (x == nil or y == nil) and a.GetXY then x, y = a:GetXY() end
+    elseif type(a) == "number" then
+        x, y = a, b
+    end
+    if type(x) == "number" and type(y) == "number" and not Secret(x) and not Secret(y) and (x > 0 or y > 0) then
+        return x, y
+    end
+end
+
+-- Your corpse while you're a ghost: the map holding it, and where (0 to 1). The game gives it on your map or on one
+-- that holds yours; found on a continent, it goes on the zone at that spot. Failing those, where you died.
+local function Corpse(playerMap)
+    if type(C_DeathInfo) ~= "table" or type(C_DeathInfo.GetCorpseMapPosition) ~= "function" then return nil end
+    local ok, ghost = pcall(UnitIsGhost, "player")
+    if not ok or Secret(ghost) or ghost ~= true then return nil end
+    local map = playerMap
+    for _ = 1, 4 do
+        if type(map) ~= "number" or map == 0 then break end
+        local x, y = CorpseOn(map)
+        if x then
+            if map ~= playerMap then
+                local okZone, zone = pcall(C_Map.GetMapInfoAtPosition, map, x, y)
+                zone = okZone and type(zone) == "table" and zone.mapID
+                local zx, zy
+                if type(zone) == "number" and zone ~= map then zx, zy = CorpseOn(zone) end
+                if zx then return zone, zx, zy end
+            end
+            return map, x, y
+        end
+        local okInfo, info = pcall(C_Map.GetMapInfo, map)
+        map = okInfo and type(info) == "table" and info.parentMapID or nil
+    end
+    if diedAt then return diedAt.map, diedAt.x, diedAt.y end
+end
+
 local function KnownMaps()
     local list = {}
     local ok, children = pcall(C_Map.GetMapChildrenInfo, AZEROTH, nil, true)
@@ -293,6 +382,70 @@ local function ReadAll(playerMap, full)
         got.spots[#got.spots + 1] = spot
         got.texts[key] = got.texts[key] or text()
     end
+    local function Shown(frame) -- a world map pin on a map this pass reads
+        local map = type(frame) == "table" and frame.UiMapID
+        return type(map) == "number" and (full or map == playerMap) and not frame.miniMapIcon and not frame.hidden
+            and type(frame.x) == "number" and type(frame.y) == "number" and type(frame.data) == "table"
+    end
+
+    -- What the game lists on maps (Blizzard's quest markers, flight points): your map every pass, other maps a few per
+    -- full pass, kept from the last time they were read. First, so a flight point's picture is listed this pass.
+    local check = { playerMap }
+    if full then
+        if not known or #known == 0 then known = KnownMaps() end
+        for _ = 1, math.min(MARKER_MAPS, #known) do
+            markerNext = markerNext % #known + 1
+            check[#check + 1] = known[markerNext]
+        end
+    end
+    for _, map in ipairs(check) do
+        local ok, onMap = pcall(C_QuestLog.GetQuestsOnMap, map)
+        markers[map] = ok and type(onMap) == "table" and onMap or nil
+        if type(C_TaxiMap) == "table" and type(C_TaxiMap.GetTaxiNodesForMap) == "function" then
+            local okTaxi, nodes = pcall(C_TaxiMap.GetTaxiNodesForMap, map)
+            taxis[map] = okTaxi and type(nodes) == "table" and nodes or nil
+        end
+    end
+
+    -- Townsfolk: the vendors, trainers, flight masters ... you've switched on in Questie's map menu. On a full pass
+    -- their pictures are listed afresh first, so every pin has its number.
+    local manual = questie and type(questie.manualFrames) == "table" and questie.manualFrames or {}
+    local function EachManual(visit)
+        for _, byId in pairs(manual) do
+            for _, names in pairs(type(byId) == "table" and byId or {}) do
+                for _, name in pairs(type(names) == "table" and names or {}) do
+                    if Shown(_G[name]) then visit(_G[name]) end
+                end
+            end
+        end
+    end
+    if full then
+        local seen = { [MAP_PIN_PICTURE] = true, [FLIGHT_PICTURE] = true }
+        for _, nodes in pairs(taxis) do
+            for _, node in ipairs(nodes) do seen[FlightPicture(node)] = true end
+        end
+        EachManual(function(frame)
+            local picture = Picture(frame.data.Icon)
+            if picture then seen[picture] = true end
+        end)
+        local list, number = {}, {}
+        for picture in pairs(seen) do list[#list + 1] = picture end
+        table.sort(list)
+        for i = #list, TOWNSFOLK_PICTURES + 1, -1 do list[i] = nil end
+        for i, picture in ipairs(list) do number[picture] = i - 1 end
+        pictures.list, pictures.number = list, number
+    end
+    EachManual(function(frame)
+        local data, tex = frame.data, frame.texture or {}
+        local n = pictures.number[Picture(data.Icon) or ""]
+        if n then
+            Add(For(frame.UiMapID), { x = frame.x, y = frame.y, icon = TOWNSFOLK + n, overlay = 0, r = tex.r, g = tex.g,
+                b = tex.b }, "townsfolk " .. tostring(data.spawnType) .. " " .. tostring(data.id), function()
+                return TownsfolkText(data)
+            end)
+        end
+    end)
+
     if questie then
         for questId, names in pairs(questie.questIdFrames) do
             for _, name in pairs(names) do
@@ -321,18 +474,53 @@ local function ReadAll(playerMap, full)
         end
     end
 
-    -- Blizzard's markers: your map every pass; other maps a few per full pass, kept from the last time they were read.
-    local check = { playerMap }
-    if full then
-        if not known or #known == 0 then known = KnownMaps() end
-        for _ = 1, math.min(MARKER_MAPS, #known) do
-            markerNext = markerNext % #known + 1
-            check[#check + 1] = known[markerNext]
+    -- Your corpse, on whichever map holds it (read this pass: a map not read now keeps its last pins)
+    local corpseMap, cx, cy = Corpse(playerMap)
+    if corpseMap and (full or corpseMap == playerMap) then
+        Add(For(corpseMap), { x = cx * 100, y = cy * 100, icon = CORPSE, overlay = 0 }, "corpse", function()
+            return TipText("Your corpse", "")
+        end)
+    end
+
+
+    -- Flight points: your faction's and the neutral ones. Learned is what this character's flight masters have
+    -- listed (the game's own "undiscovered" can't be trusted on Forever: OpenMap found it lists every one as found);
+    -- before any flight master has been opened, none is marked unlearned.
+    local okFaction, faction = pcall(UnitFactionGroup, "player")
+    local mine = okFaction and ({ Horde = 1, Alliance = 2 })[faction] or nil
+    local flights = charDb and charDb.flights or {}
+    for map, nodes in pairs(taxis) do
+        if full or map == playerMap then
+            for _, node in ipairs(nodes) do
+                local x, y = Position(node.position)
+                local side = type(node.faction) == "number" and node.faction or 0
+                local name = Plain(node.name)
+                local n = pictures.number[FlightPicture(node)]
+                if x and n and name ~= "" and not name:find("^zz") and x >= 0 and x <= 1 and y >= 0 and y <= 1
+                    and (side == 0 or mine == nil or side == mine) then
+                    local learned = node.isUndiscovered ~= true and (next(flights) == nil or flights[name] == true)
+                    local shade = learned and 1 or 0.45
+                    Add(For(map), { x = x * 100, y = y * 100, icon = TOWNSFOLK + n, overlay = 0, r = shade, g = shade,
+                        b = shade }, "flight " .. tostring(node.nodeID or name), function()
+                        return TipText(name, learned and "Flight point" or "Flight point, not learned")
+                    end)
+                end
+            end
         end
     end
-    for _, map in ipairs(check) do
-        local ok, onMap = pcall(C_QuestLog.GetQuestsOnMap, map)
-        markers[map] = ok and type(onMap) == "table" and onMap or nil
+
+    -- Your map pin (the one Ctrl+click puts on the game's map)
+    local okPin, hasPin = pcall(C_Map.HasUserWaypoint)
+    if okPin and hasPin == true then
+        local okPoint, point = pcall(C_Map.GetUserWaypoint)
+        local map = okPoint and type(point) == "table" and point.uiMapID
+        local x, y = Position(okPoint and type(point) == "table" and point.position)
+        local n = pictures.number[MAP_PIN_PICTURE]
+        if type(map) == "number" and x and n and (full or map == playerMap) then
+            Add(For(map), { x = x * 100, y = y * 100, icon = TOWNSFOLK + n, overlay = 0 }, "map pin", function()
+                return TipText("Map pin", "")
+            end)
+        end
     end
     for map, list in pairs(markers) do
         if full or map == playerMap then
@@ -468,12 +656,13 @@ local function Refresh(playerMap, entered)
     if playerMap ~= 0 then found[playerMap] = found[playerMap] or { spots = {}, texts = {} } end
     if full then
         for map in pairs(subjects) do
-            if map ~= ICONS then found[map] = found[map] or { spots = {}, texts = {} } end
+            if map ~= ICONS and map ~= PICTURES then found[map] = found[map] or { spots = {}, texts = {} } end
         end
     end
     for map, got in pairs(found) do Update(map, Lists(got)) end
     local icons = full and IconChoices()
     if icons then Update(ICONS, {}, icons) end
+    if full and (#pictures.list > 0 or subjects[PICTURES]) then Update(PICTURES, {}, pictures.list) end
     local mine = subjects[playerMap]
     if entered and mine then mine.due = math.max(mine.due, PassLength(mine)) end
 end
@@ -597,12 +786,35 @@ end)
 
 strip:RegisterEvent("ADDON_LOADED")
 strip:RegisterEvent("DISPLAY_SIZE_CHANGED")
+strip:RegisterEvent("PLAYER_DEAD")
+strip:RegisterEvent("PLAYER_UNGHOST")
+strip:RegisterEvent("TAXIMAP_OPENED")
 strip:SetScript("OnEvent", function(_, event, name)
     if event == "DISPLAY_SIZE_CHANGED" then
         Fit()
+    elseif event == "PLAYER_DEAD" then -- where you died, in case the game gives no place for your corpse later
+        Read()
+        local placed = sent.map ~= 0 and sent.flags % (2 * NO_POSITION) < NO_POSITION
+            and sent.flags % (2 * HIDDEN_POSITION) < HIDDEN_POSITION
+        diedAt = placed and { map = sent.map, x = sent.x / 65535, y = sent.y / 65535 } or nil
+    elseif event == "PLAYER_UNGHOST" then
+        diedAt = nil
+    elseif event == "TAXIMAP_OPENED" then -- a flight master's map: the flight points it lists as learned are yours
+        if charDb and type(NumTaxiNodes) == "function" then
+            for i = 1, NumTaxiNodes() do
+                local okKind, kind = pcall(TaxiNodeGetType, i)
+                local okName, nodeName = pcall(TaxiNodeName, i)
+                if okKind and okName and LEARNED[kind] and type(nodeName) == "string" and not Secret(nodeName) then
+                    charDb.flights[Plain(nodeName)] = true
+                end
+            end
+        end
     elseif name == "SideMap" then
         SideMapDB = SideMapDB or {}
         db = SideMapDB
+        SideMapCharDB = SideMapCharDB or {}
+        charDb = SideMapCharDB
+        charDb.flights = charDb.flights or {}
         strip:SetShown(not db.hidden)
     end
 end)
