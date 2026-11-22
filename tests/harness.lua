@@ -93,7 +93,13 @@ local function Load(client)
     }
     _G.QuestieLoader = nil
     if world.questie then
-        _G.QuestieLoader = { ImportModule = function(_, name) return name == "QuestieMap" and world.questie or {} end }
+        _G.QuestieLoader = { ImportModule = function(_, name)
+            if name == "QuestieMap" then return world.questie end
+            if name == "QuestieQuest" then -- Questie's own check: a quest you don't track, when it hides those
+                return { ShouldShowQuestNotes = function(_, id) return not (world.untracked and world.untracked[id]) end }
+            end
+            return {}
+        end }
     end
     _G.GetPlayerFacing = function() return world.facing end
     _G.issecretvalue = function(v) return v == SECRET end
@@ -101,6 +107,7 @@ local function Load(client)
     _G.unpack = table.unpack
     _G.SlashCmdList = {}
     _G.SideMapDB = world.saved
+    _G.Questie = world.usedIcons and { usedIcons = world.usedIcons } or nil
     dofile("SideMap.lua")
     frame.scripts.OnEvent(frame, "ADDON_LOADED", "SideMap")
     return frame
@@ -459,6 +466,33 @@ check("the thinned objective keeps its spread", wide > 50, true)
 local set = last.set
 for _ = 1, 10 do Tick(frame, 0.6) end
 check("thinning the same way every time keeps the set", Next(frame, 1413).set, set)
+
+-- Questie's pin pictures, as your Questie options set them, go out under 65535 for the app to draw the same
+frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} }, usedIcons = {
+    [1] = "Interface\\Addons\\Questie\\Icons\\node.tga",
+    [5] = "Interface\\WorldMap\\WorldMapPartyIcon",          -- a game picture: the app keeps its default
+    [6] = "Interface\\Addons\\Questie\\Icons\\available.blp",
+} })
+local icons = CollectTips(frame, 65535)
+check("Questie's pin pictures are sent", (icons[0] or "") .. ", " .. (icons[1] or ""), "1 node, 6 available")
+check("a picture from outside Questie's folder isn't", icons[2], nil)
+world.usedIcons[1] = "Interface\\Addons\\Questie\\Icons\\slay.blp"
+for _ = 1, 4 do Tick(frame, 0.6) end -- a full reread
+icons = CollectTips(frame, 65535)
+check("a changed choice comes through", icons[0], "1 slay")
+world.usedIcons[2] = "Interface\\Addons\\Questie\\Icons\\node.tga"
+for _ = 1, 4 do Tick(frame, 0.6) end
+icons = CollectTips(frame, 65535)
+check("a newly chosen one too", icons[1], "2 node")
+
+-- Blizzard's marker stays out of Questie's way: only for a quest Questie would show but has no pins for
+frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} }, untracked = { [4002] = true } })
+QuestiePin(4003, 1429, 30, 30, 1, { hidden = true }) -- a finished objective, hidden by Questie
+world.onMap[1429] = { { questID = 4002, x = 0.2, y = 0.2 }, { questID = 4003, x = 0.3, y = 0.3 },
+    { questID = 4004, x = 0.4, y = 0.4 } }
+all, last = Collect(frame, 1429)
+check("no marker for a quest Questie hides as untracked, or whose pins it hid", last.count, 1)
+check("a quest Questie has nothing for still gets one", all[0] and Near(all[0].x, 40, 0.002), true)
 
 -- Spots of one objective share its tip; long names are cut between letters
 frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} } })

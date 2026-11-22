@@ -41,7 +41,9 @@ Each pin points at a tip: its quest's name, then a line break and its progress l
 
 Flags: 1 in combat, 2 dead, 4 in an instance, 8 no position, 16 position hidden by the game, 32 no facing, 64 Questie not found.
 
-Pin icons are Questie's `ICON_TYPE` numbers (1-24). 62 and 63 are Blizzard's marker for an unfinished and a finished quest. Overlays: 1 a bag (started by an item), 2 a cog (started by an object).
+Pin icons are Questie's `ICON_TYPE` numbers (1-24). 62 and 63 are Blizzard's marker for an unfinished and a finished quest. Blizzard's marker goes only where Questie has no pins for the quest on that map, shown or hidden, and only for a quest Questie shows at all: with Questie's "Hide icons of untracked quests" on, an untracked quest gets no marker either. The addon asks Questie with its own read-only check, `QuestieQuest:ShouldShowQuestNotes`.
+
+Your Questie options can swap the picture for each kind of pin (dots for objectives, say). The addon reads Questie's choices (`Questie.usedIcons`) on each full reread and sends them as if they were a map's tips, under map number 65535: one tip per pin type, `<type> <file>`, like `1 node`. Only pictures from Questie's Icons folder are sent; for any other the app keeps the default. Overlays: 1 a bag (started by an item), 2 a cog (started by an object).
 
 ## Limits
 

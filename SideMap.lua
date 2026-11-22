@@ -4,8 +4,8 @@
 --   The SideMap app (Windows) reads the strip off the screen and draws the map with your arrow and the pins. Nothing
 --   comes back into the game.
 --   The pins are the ones Questie has drawn on the world map, for every map, already clustered, colored and hidden
---   by Questie's own settings, so you can browse other maps in the app. Quests Questie has no pins for on a map get
---   Blizzard's quest marker instead. Each update is about one map: your own while it has something new, then
+--   by Questie's own settings, so you can browse other maps in the app. A quest Questie would show but has no pins
+--   for on a map gets Blizzard's quest marker instead; one Questie hides (untracked, when it's set to) gets none. Each update is about one map: your own while it has something new, then
 --   other maps one at a time, then yours every other update and the rest in turn. Three pins ride along with each
 --   update, so your map's pins arrive in a few seconds and every map's within a minute or two.
 --   Each pin points at a tip: its quest's name, and for an objective the game's progress line, like
@@ -19,6 +19,7 @@ local PIN_REFRESH = 0.5 -- seconds between rereading your map's pins: going thro
 local FULL_EVERY = 4 -- every 4th reread takes in every map, so other maps are at most 2 seconds old
 local MARKER_MAPS = 4 -- maps whose Blizzard markers each full reread asks the game for, in turn
 local AZEROTH = 947 -- the world map, whose maps are the ones asked about for Blizzard's markers
+local ICONS = 65535 -- no map: the number Questie's pin pictures go out under, as if they were a map's tips
 local VERSION = 5 -- the strip's layout, so the app can tell when it's talking to an addon it doesn't know
 local LEVELS = { 0, 85, 170, 255 } -- 2 bits per color channel: colors arrive up to 8 off on Forever, these survive it
 local SYNC = { { 255, 255, 255 }, { 0, 0, 0 }, { 255, 255, 255 }, { 0, 0, 0 } } -- the app finds the strip by this
@@ -152,12 +153,41 @@ local known -- every map under Azeroth, for Blizzard's markers; read once
 local markerNext = 0 -- where the round of reading Blizzard's markers on other maps is
 local markers = {} -- map ID = Blizzard's quest markers there, as last read
 
--- Questie's map module, read only: its tables are looked at, never called, so nothing of ours runs inside Questie.
-local function QuestieMap()
+-- One of Questie's modules, or nil when Questie isn't loaded.
+local function QuestieModule(name)
     if type(QuestieLoader) ~= "table" or type(QuestieLoader.ImportModule) ~= "function" then return nil end
-    local ok, map = pcall(QuestieLoader.ImportModule, QuestieLoader, "QuestieMap")
-    if ok and type(map) == "table" and type(map.questIdFrames) == "table" then return map end
-    return nil
+    local ok, module = pcall(QuestieLoader.ImportModule, QuestieLoader, name)
+    return ok and type(module) == "table" and module or nil
+end
+
+-- Questie's map module, read only: its tables are looked at, never changed.
+local function QuestieMap()
+    local map = QuestieModule("QuestieMap")
+    return map and type(map.questIdFrames) == "table" and map or nil
+end
+
+-- Whether Questie shows a quest's pins at all. It doesn't for a quest you don't track, when its "Hide icons of
+-- untracked quests" is on, and then Blizzard's marker mustn't show it either. Asks Questie's own check, which only
+-- reads; without Questie, every quest shows.
+local function QuestieShows(questId)
+    local quest = QuestieModule("QuestieQuest")
+    if not quest or type(quest.ShouldShowQuestNotes) ~= "function" then return true end
+    local ok, shows = pcall(quest.ShouldShowQuestNotes, quest, questId)
+    return not ok or shows ~= false
+end
+
+-- The picture Questie draws for each pin type, as your Questie options set it (Questie.usedIcons): the app draws the
+-- same. As tips, "<type> <file>" ("1 node": kill objectives as dots), sent as if they were a map's under the number
+-- ICONS. Only pictures from Questie's Icons folder; for any other the app keeps the default.
+local function IconChoices()
+    local used = type(Questie) == "table" and Questie.usedIcons
+    if type(used) ~= "table" then return nil end
+    local texts = {}
+    for icon = 1, 63 do
+        local file = type(used[icon]) == "string" and used[icon]:match("[Qq]uestie[\\/][Ii]cons[\\/]([%w_]+)%.%a+$")
+        if file then texts[#texts + 1] = icon .. " " .. file end
+    end
+    return texts
 end
 
 local function Channel(value) -- 0..1 to 0..255
@@ -248,13 +278,14 @@ local function KnownMaps()
 end
 
 -- The pins Questie shows on every map's world map (only your map's, unless full), plus Blizzard's markers for quests
--- Questie leaves out there. By map: the spots, each with its tip key, and the tips' texts. A tip is one per quest
--- giver, turn-in, marker or objective, so all the spots of one objective share it.
+-- Questie would show but has no pins for there. By map: the spots, each with its tip key, and the tips' texts. A tip
+-- is one per quest giver, turn-in, marker or objective, so all the spots of one objective share it.
 local function ReadAll(playerMap, full)
     local found, questie = {}, QuestieMap()
     local rows, titles = {}, {} -- read once per quest per pass
+    local pinned = {} -- map ID = { quest ID = true } where Questie has pins for it, shown or hidden by its settings
     local function For(map)
-        found[map] = found[map] or { spots = {}, texts = {}, pinned = {} }
+        found[map] = found[map] or { spots = {}, texts = {} }
         return found[map]
     end
     local function Add(got, spot, key, text)
@@ -267,10 +298,13 @@ local function ReadAll(playerMap, full)
             for _, name in pairs(names) do
                 local frame = _G[name]
                 local map = type(frame) == "table" and frame.UiMapID
+                if type(map) == "number" and not frame.miniMapIcon then
+                    pinned[map] = pinned[map] or {}
+                    pinned[map][questId] = true -- a hidden pin is Questie's choice too: a finished objective, say
+                end
                 if type(map) == "number" and (full or map == playerMap) and not frame.miniMapIcon and not frame.hidden
                     and type(frame.x) == "number" and type(frame.y) == "number" and type(frame.data) == "table" then
                     local got, data, tex = For(map), frame.data, frame.texture or {}
-                    got.pinned[questId] = true
                     local key, objective = questId .. " other", false
                     if data.Type == "available" or data.Type == "complete" then
                         key = questId .. " " .. data.Type
@@ -304,7 +338,7 @@ local function ReadAll(playerMap, full)
         if full or map == playerMap then
             for _, quest in ipairs(list) do
                 local id = quest.questID
-                if id and quest.x and quest.y and not (found[map] and found[map].pinned[id]) then
+                if id and quest.x and quest.y and not (pinned[map] and pinned[map][id]) and QuestieShows(id) then
                     local done = C_QuestLog.IsComplete and C_QuestLog.IsComplete(id)
                     Add(For(map), { x = quest.x * 100, y = quest.y * 100, overlay = 0,
                         icon = done and BLIZZARD_MARKER_DONE or BLIZZARD_MARKER }, id .. " marker", function()
@@ -405,7 +439,7 @@ local function Update(map, list, texts)
     for i, pin in ipairs(list) do parts[i] = string.char(unpack(pin)) end
     local signature = table.concat(parts)
     local tips = subject.tips
-    if signature ~= subject.signature then
+    if signature ~= subject.signature or #texts ~= #tips.list then -- (only ICONS changes tips without pins)
         subject.set = (subject.set + 1) % 256
         subject.list, subject.signature, subject.next = list, signature, 1
         tips.list, tips.stamps, tips.queue, tips.next, tips.current = texts, {}, {}, 1, nil
@@ -424,7 +458,8 @@ local function Update(map, list, texts)
 end
 
 -- Rereads the pins: your map every time, every map on a full pass. A map that had pins and has none now still
--- gets an update, so the app clears it. A map you've just walked into is sent whole again, first.
+-- gets an update, so the app clears it. A map you've just walked into is sent whole again, first. Questie's pin
+-- pictures are reread on full passes too.
 local function Refresh(playerMap, entered)
     passes = passes + 1
     local full = passes % FULL_EVERY == 1
@@ -432,9 +467,13 @@ local function Refresh(playerMap, entered)
     questieFound = questie
     if playerMap ~= 0 then found[playerMap] = found[playerMap] or { spots = {}, texts = {} } end
     if full then
-        for map in pairs(subjects) do found[map] = found[map] or { spots = {}, texts = {} } end
+        for map in pairs(subjects) do
+            if map ~= ICONS then found[map] = found[map] or { spots = {}, texts = {} } end
+        end
     end
     for map, got in pairs(found) do Update(map, Lists(got)) end
+    local icons = full and IconChoices()
+    if icons then Update(ICONS, {}, icons) end
     local mine = subjects[playerMap]
     if entered and mine then mine.due = math.max(mine.due, PassLength(mine)) end
 end
