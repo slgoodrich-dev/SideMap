@@ -1,5 +1,5 @@
 #!/bin/sh
-# Copies SideMap into the WoW Forever client. Run with the game closed.
+# Copies SideMap into the WoW Forever client. Run it any time, then /reload in game.
 set -e
 src=$(cd "$(dirname "$0")" && pwd)
 addons="/d/World of Warcraft/_forever_/Interface/AddOns"

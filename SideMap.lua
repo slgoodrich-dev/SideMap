@@ -21,6 +21,9 @@ local MARKER_MAPS = 4 -- maps whose Blizzard markers each full reread asks the g
 local AZEROTH = 947 -- the world map, whose maps are the ones asked about for Blizzard's markers
 local ICONS = 65535 -- no map: the number Questie's pin pictures go out under, as if they were a map's tips
 local PICTURES = 65534 -- no map either: the pictures Questie's townsfolk pins use, in their numbered order
+local PLAYER = 65533 -- nor this: your level and Fishing rank, for the app's zone levels and fishing on hover
+local EXPLORED = 65532 -- nor this: the pieces of each zone's map you've explored, for the app to shade the rest
+local SPECIAL = { [ICONS] = true, [PICTURES] = true, [PLAYER] = true, [EXPLORED] = true }
 local VERSION = 5 -- the strip's layout, so the app can tell when it's talking to an addon it doesn't know
 local LEVELS = { 0, 85, 170, 255 } -- 2 bits per color channel: colors arrive up to 8 off on Forever, these survive it
 local SYNC = { { 255, 255, 255 }, { 0, 0, 0 }, { 255, 255, 255 }, { 0, 0, 0 } } -- the app finds the strip by this
@@ -201,6 +204,73 @@ local function IconChoices()
         local file = type(used[icon]) == "string" and used[icon]:match("[Qq]uestie[\\/][Ii]cons[\\/]([%w_]+)%.%a+$")
         if file then texts[#texts + 1] = icon .. " " .. file end
     end
+    return texts
+end
+
+-- Your level and Fishing rank, as tips: "level 23", "fishing 150" (none without Fishing). WoW Forever has the skill by
+-- its ID; older clients only as a skill line, found by the spell's name.
+local FISHING_SKILL, FISHING_SPELL = 356, 7620
+local function PlayerTips()
+    local texts = {}
+    local level = type(UnitLevel) == "function" and UnitLevel("player")
+    if type(level) == "number" and not Secret(level) and level > 0 then texts[#texts + 1] = "level " .. level end
+    local rank
+    local byId = C_SkillInfo and C_SkillInfo.GetSkillLineInfoByID
+    if byId then
+        local ok, info = pcall(byId, FISHING_SKILL)
+        if ok and type(info) == "table" and type(info.rank) == "number" and not Secret(info.rank) then rank = info.rank end
+    end
+    if not rank and type(GetNumSkillLines) == "function" and type(GetSkillLineInfo) == "function" then
+        local name = type(GetSpellInfo) == "function" and GetSpellInfo(FISHING_SPELL)
+        for i = 1, GetNumSkillLines() do
+            local skill, header, _, skillRank = GetSkillLineInfo(i)
+            if name and not header and skill == name then rank = skillRank break end
+        end
+    end
+    if type(rank) == "number" and rank > 0 then texts[#texts + 1] = "fishing " .. rank end
+    return texts
+end
+
+-- The pieces of each zone's map you've explored, one tip a zone: "<map> <piece> <piece> ...", each piece its width,
+-- height and place on the zone's art ("w.h.x.y", in base 36 to keep it short). A zone with none still says so, so the
+-- app shades all of it; a long one goes in several tips. Made again when the game says you've explored somewhere.
+local explored
+local function Base36(n)
+    local digits, out = "0123456789abcdefghijklmnopqrstuvwxyz", ""
+    n = math.max(0, math.floor(n))
+    repeat
+        local d = n % 36
+        out = digits:sub(d + 1, d + 1) .. out
+        n = math.floor(n / 36)
+    until n == 0
+    return out
+end
+local function ExploredTips()
+    local texts = {}
+    local ok, zones = pcall(C_Map.GetMapChildrenInfo, AZEROTH, 3, true) -- 3: zones (cities too), every continent
+    if not ok or type(zones) ~= "table" or not C_MapExplorationInfo then return texts end
+    local ids = {}
+    for _, info in ipairs(zones) do
+        if type(info) == "table" and type(info.mapID) == "number" then ids[#ids + 1] = info.mapID end
+    end
+    table.sort(ids)
+    for _, map in ipairs(ids) do
+        local got, pieces = pcall(C_MapExplorationInfo.GetExploredMapTextures, map)
+        local line = tostring(map)
+        for _, info in ipairs(got and type(pieces) == "table" and pieces or {}) do
+            local w, h, x, y = info.textureWidth, info.textureHeight, info.offsetX, info.offsetY
+            if type(w) == "number" and type(h) == "number" and type(x) == "number" and type(y) == "number" then
+                local piece = Base36(w) .. "." .. Base36(h) .. "." .. Base36(x) .. "." .. Base36(y)
+                if #line + 1 + #piece > TIP_MOST then
+                    texts[#texts + 1] = line
+                    line = tostring(map)
+                end
+                line = line .. " " .. piece
+            end
+        end
+        texts[#texts + 1] = line
+    end
+    for i = #texts, MAX_TIPS + 1, -1 do texts[i] = nil end
     return texts
 end
 
@@ -656,13 +726,18 @@ local function Refresh(playerMap, entered)
     if playerMap ~= 0 then found[playerMap] = found[playerMap] or { spots = {}, texts = {} } end
     if full then
         for map in pairs(subjects) do
-            if map ~= ICONS and map ~= PICTURES then found[map] = found[map] or { spots = {}, texts = {} } end
+            if not SPECIAL[map] then found[map] = found[map] or { spots = {}, texts = {} } end
         end
     end
     for map, got in pairs(found) do Update(map, Lists(got)) end
     local icons = full and IconChoices()
     if icons then Update(ICONS, {}, icons) end
     if full and (#pictures.list > 0 or subjects[PICTURES]) then Update(PICTURES, {}, pictures.list) end
+    if full then
+        Update(PLAYER, {}, PlayerTips())
+        explored = explored or ExploredTips()
+        Update(EXPLORED, {}, explored)
+    end
     local mine = subjects[playerMap]
     if entered and mine then mine.due = math.max(mine.due, PassLength(mine)) end
 end
@@ -789,6 +864,7 @@ strip:RegisterEvent("DISPLAY_SIZE_CHANGED")
 strip:RegisterEvent("PLAYER_DEAD")
 strip:RegisterEvent("PLAYER_UNGHOST")
 strip:RegisterEvent("TAXIMAP_OPENED")
+strip:RegisterEvent("MAP_EXPLORATION_UPDATED")
 strip:SetScript("OnEvent", function(_, event, name)
     if event == "DISPLAY_SIZE_CHANGED" then
         Fit()
@@ -799,6 +875,8 @@ strip:SetScript("OnEvent", function(_, event, name)
         diedAt = placed and { map = sent.map, x = sent.x / 65535, y = sent.y / 65535 } or nil
     elseif event == "PLAYER_UNGHOST" then
         diedAt = nil
+    elseif event == "MAP_EXPLORATION_UPDATED" then -- somewhere new: the explored pieces are read again
+        explored = nil
     elseif event == "TAXIMAP_OPENED" then -- a flight master's map: the flight points it lists as learned are yours
         if charDb and type(NumTaxiNodes) == "function" then
             for i = 1, NumTaxiNodes() do

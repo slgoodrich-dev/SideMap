@@ -45,6 +45,8 @@ Pin icons are Questie's `ICON_TYPE` numbers (1-24). 31 is your corpse while you'
 
 Your Questie options can swap the picture for each kind of pin (dots for objectives, say). The addon reads Questie's choices (`Questie.usedIcons`) on each full reread and sends them as if they were a map's tips, under map number 65535: one tip per pin type, `<type> <file>`, like `1 node`. Only pictures from Questie's Icons folder are sent; for any other the app keeps the default. Overlays: 1 a bag (started by an item), 2 a cog (started by an object).
 
+Two more lists go out the same way on each full reread. Under 65533: your level and Fishing rank, `level 23` and `fishing 150` (none without Fishing; the rank by `C_SkillInfo.GetSkillLineInfoByID(356)`, or the skill lines on older clients), for the app's zone levels and fishing on hover. Under 65532: the pieces of each zone's map you've explored (`C_MapExplorationInfo.GetExploredMapTextures`), one tip a zone, `<map> <piece> ...`, each piece its width, height and place on the zone's art in base 36 (`3k.3k.cw.x` is 128, 128, 464, 33); a zone with none explored is just its number, and a long one runs over several tips. They're read again only when the game says you've explored somewhere (MAP_EXPLORATION_UPDATED). The app shades the rest.
+
 ## Limits
 
 - Inside instances the game gives no position, so the app shows that you're in an instance.
@@ -53,7 +55,7 @@ Your Questie options can swap the picture for each kind of pin (dots for objecti
 
 ## Install
 
-Run `install.sh` with the game closed. It also removes `SideMapProbe`, the strip test's addon, which draws in the same corner.
+Run `install.sh`, then `/reload` in game. It also removes `SideMapProbe`, the strip test's addon, which draws in the same corner.
 
 ## Tests
 

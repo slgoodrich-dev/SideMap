@@ -123,6 +123,11 @@ local function Load(client)
     _G.TaxiNodeName = function(i) return world.taxiMap[i][1] end
     _G.TaxiNodeGetType = function(i) return world.taxiMap[i][2] end
     _G.Questie = world.usedIcons and { usedIcons = world.usedIcons } or nil
+    _G.UnitLevel = function() return world.level or 1 end
+    _G.C_SkillInfo = { GetSkillLineInfoByID = function(id)
+        if id == 356 and world.fishing then return { name = "Fishing", rank = world.fishing } end
+    end }
+    _G.C_MapExplorationInfo = { GetExploredMapTextures = function(map) return world.explored and world.explored[map] or {} end }
     dofile("SideMap.lua")
     frame.scripts.OnEvent(frame, "ADDON_LOADED", "SideMap")
     return frame
@@ -632,6 +637,27 @@ check("two spots of one objective, one tip", all[0].tip, all[1].tip)
 check("three tips for four pins", last.tip.count, 3)
 check("a long name stops at 240 bytes", texts[all[2].tip], string.rep(E, 120))
 check("never halfway through a letter", texts[all[3].tip], "a" .. string.rep(E, 119))
+
+-- Your level and Fishing rank, and the zones' explored pieces, go out under 65533 and 65532
+frame = Load({ map = 1411, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} }, level = 23, fishing = 150,
+    children = { { mapID = 1412 }, { mapID = 1411 } },
+    explored = { [1411] = { { textureWidth = 128, textureHeight = 128, offsetX = 464, offsetY = 33 },
+        { textureWidth = 512, textureHeight = 256, offsetX = 244, offsetY = 0 } } } })
+local player = CollectTips(frame, 65533)
+check("your level is sent", player[0], "level 23")
+check("and your Fishing rank", player[1], "fishing 150")
+local seen = CollectTips(frame, 65532)
+check("a zone's explored pieces, in base 36", seen[0], "1411 3k.3k.cw.x e8.74.6s.0")
+check("a zone with none explored says so", seen[1], "1412")
+world.explored[1412] = { { textureWidth = 100, textureHeight = 100, offsetX = 0, offsetY = 0 } }
+for _ = 1, 4 do Tick(frame, 0.6) end
+check("explored pieces are kept until the game says you explored more", CollectTips(frame, 65532)[1], "1412")
+frame.scripts.OnEvent(frame, "MAP_EXPLORATION_UPDATED")
+for _ = 1, 4 do Tick(frame, 0.6) end
+check("then read again", CollectTips(frame, 65532)[1], "1412 2s.2s.0.0")
+frame = Load({ map = 1411, x = 0.5, y = 0.5, facing = 0, level = 7 })
+player = CollectTips(frame, 65533)
+check("without Fishing, only the level", (player[0] or "") .. "|" .. tostring(player[1]), "level 7|nil")
 
 say(failures == 0 and "ALL PASS" or (failures .. " FAILED"))
 os.exit(failures == 0 and 0 or 1)
