@@ -1,20 +1,27 @@
 -- Feeds the SideMap app on a side monitor: your map, position, facing and Questie's map pins.  /sidemap hides or
 -- shows it.
---   It draws a thin strip of colored blocks along the top edge, in the top left corner, ten times a second.
+--   It draws a thin strip of colored blocks along the top edge, from the top left corner, ten times a second.
 --   The SideMap app (Windows) reads the strip off the screen and draws the map with your arrow and the pins. Nothing
 --   comes back into the game.
 --   The pins are the ones Questie has drawn on the world map, for every map, already clustered, colored and hidden
 --   by Questie's own settings, so you can browse other maps in the app. A quest Questie would show but has no pins
---   for on a map gets Blizzard's quest marker instead; one Questie hides (untracked, when it's set to) gets none. Each update is about one map: your own while it has something new, then
---   other maps one at a time, then yours every other update and the rest in turn. Three pins ride along with each
---   update, so your map's pins arrive in a few seconds and every map's within a minute or two.
+--   for on a map gets Blizzard's quest marker instead; one Questie hides (hidden, untracked or out of focus, when it's
+--   set to) gets none. Each update has five slots, each about one map: your map's pins first, then the lists the
+--   app needs to draw it (pictures, icon choices, your level, explored land), then your map's tips, then other maps
+--   with something new; with nothing new, your map every other slot and the rest in turn. A slot carries three pins
+--   and a little tip text, or only text, so your map's pins arrive within a second or two and every map's soon after.
 --   Each pin points at a tip: its quest's name, and for an objective the game's progress line, like
---   "1/10 Boar Meat". Tips go a part at a time, a changed one first, so progress shows in the app within a second.
+--   "1/10 Boar Meat". Tips go a piece at a time, a changed one first, so progress shows in the app within a second.
+--   HandyNotes' pins go too, from the plugins you have on in HandyNotes, with their own tooltips (HnStep).
 --   /sidemap info prints what the strip is sending.
+--   /sidemap unexplored has the app show unexplored land too, shaded (off: blank, as the game's map). Without OpenMap
+--   only: with it, OpenMap's own setting rules.
+--   /sidemap questie, /sidemap handynotes (or hn) and /sidemap openmap switch what the app shows from each: off, as if
+--   that addon weren't there (Blizzard's quest markers, no HandyNotes pins, the game's own map). On by default.
 -- Alt+Z doesn't hide the strip: the app would lose you.
 
 local BLOCK = 4 -- physical pixels per block side: the app reads the middle pixel, clear of edge blending
-local RATE = 0.1 -- seconds between updates: the app reads ten times a second
+local RATE = 0.1 -- seconds between updates: the app reads three times to each
 local PIN_REFRESH = 0.5 -- seconds between rereading your map's pins: going through them every update is waste
 local FULL_EVERY = 4 -- every 4th reread takes in every map, so other maps are at most 2 seconds old
 local MARKER_MAPS = 4 -- maps whose Blizzard markers each full reread asks the game for, in turn
@@ -23,21 +30,26 @@ local ICONS = 65535 -- no map: the number Questie's pin pictures go out under, a
 local PICTURES = 65534 -- no map either: the pictures Questie's townsfolk pins use, in their numbered order
 local PLAYER = 65533 -- nor this: your level and Fishing rank, for the app's zone levels and fishing on hover
 local EXPLORED = 65532 -- nor this: the pieces of each zone's map you've explored, for the app to shade the rest
-local SPECIAL = { [ICONS] = true, [PICTURES] = true, [PLAYER] = true, [EXPLORED] = true }
-local VERSION = 5 -- the strip's layout, so the app can tell when it's talking to an addon it doesn't know
+local DUNGEON = 65531 -- nor this: the dungeon you're in, from ForeverDungeonJournal's map of it
+local SPECIAL = { [ICONS] = true, [PICTURES] = true, [PLAYER] = true, [EXPLORED] = true, [DUNGEON] = true }
+local VERSION = 7 -- the strip's layout, so the app can tell when it's talking to an addon it doesn't know
 local LEVELS = { 0, 85, 170, 255 } -- 2 bits per color channel: colors arrive up to 8 off on Forever, these survive it
 local SYNC = { { 255, 255, 255 }, { 0, 0, 0 }, { 255, 255, 255 }, { 0, 0, 0 } } -- the app finds the strip by this
 local CALIBRATION = { { 0, 0, 0 }, { 85, 85, 85 }, { 170, 170, 170 }, { 255, 255, 255 } } -- the app reads data against these as they arrive
-local PINS_PER_UPDATE = 3
+local SLOTS = 5 -- per update, each about one map: your map, the lists and other maps share an update
+local PINS_PER_SLOT = 3
 local PIN_BYTES = 8 -- x (2), y (2), kind, color (2), tip
 local MAX_PINS = 1000 -- a map's most, its count in two bytes: the Barrens alone has over 255. More would take minutes
 local MAX_TIPS = 255 -- the tip number travels in one byte
-local TIP_CHUNK = 16 -- bytes of tip text per update
-local TIP_MOST = 15 * TIP_CHUNK -- a tip's longest: its part number and part count share a byte
--- 10 about you, the map this update is about (2), 5 of pin header, the pins, 4 of tip header, the tip text, the
--- checksum
-local BYTES = 12 + 5 + PINS_PER_UPDATE * PIN_BYTES + 4 + TIP_CHUNK + 1
-local DATA_BLOCKS = math.ceil(BYTES * 8 / 6) -- 6 bits a block, the last bits zero
+local TIP_CHUNK = 16 -- bytes of tip text in a slot with pins
+local TEXT_CHUNK = PINS_PER_SLOT * PIN_BYTES + TIP_CHUNK -- in a slot with text where the pins would go: 40
+local TEXT_IN_PINS = 65535 -- a slot's first pin index when it carries text where the pins would go
+local STEP = 8 -- a tip's pieces start every 8 bytes: a piece's place goes in the top 5 bits of a byte
+local TIP_MOST = 240 -- a tip's longest
+-- A slot: the map it's about (2), 5 of pin header, the pins (or text), 4 of tip header, the tip text
+local SLOT_BYTES = 2 + 5 + PINS_PER_SLOT * PIN_BYTES + 4 + TIP_CHUNK
+local BYTES = 10 + SLOTS * SLOT_BYTES + 2 -- 10 about you, the slots, the checksum (2)
+local DATA_BLOCKS = math.ceil(BYTES * 8 / 6) -- 6 bits a block
 
 -- Flag bits, sent in one byte
 local IN_COMBAT = 1
@@ -46,18 +58,27 @@ local IN_INSTANCE = 4
 local NO_POSITION = 8 -- the game gives no position here (instances, some boats and zeppelins)
 local HIDDEN_POSITION = 16 -- the game hid the position as a secret value
 local NO_FACING = 32
-local NO_QUESTIE = 64 -- Questie isn't loaded, or keeps its pins somewhere this addon doesn't know
+local NO_QUESTIE = 64 -- Questie isn't loaded, is switched off (/sidemap questie), or keeps its pins elsewhere
+local NO_OPENMAP = 128 -- OpenMap isn't loaded, or is switched off (/sidemap openmap): the app draws the game's map
 
 -- Pin kinds beyond Questie's own icon numbers (1-24, Questie.ICON_TYPE_*)
 local BLIZZARD_MARKER = 62 -- a quest Questie has no pins for here, at Blizzard's marker
 local BLIZZARD_MARKER_DONE = 63
-local TOWNSFOLK = 32 -- 32-61: one of Questie's townsfolk pins (vendors, trainers ...), drawn with picture n - 32
-local TOWNSFOLK_PICTURES = 30
+local TOWNSFOLK = 32 -- 32-61: a picture pin (Questie's townsfolk, flight points, HandyNotes ...), drawn with picture
+-- n - 32 + 30 x its overlay bits (PictureSpot)
+local TOWNSFOLK_PICTURES = 120
 local CORPSE = 31 -- your corpse, while you're a ghost
-local LOOT_OVERLAY, OBJECT_OVERLAY = 1, 2 -- the small bag or cog Questie puts on quests started by an item or object
+local LOOT_OVERLAY, OBJECT_OVERLAY = 1, 2 -- a quest started by an item or object: Questie draws a bag or cog, with the
+-- quest's icon as a badge
+-- Map types the game's map shows no quest markers on (Enum.UIMapType Cosmic, World, Continent), as its
+-- MapUtil.ShouldMapTypeShowQuests: there a quest is its zone's marker again.
+local NO_QUEST_MARKERS = { [0] = true, [1] = true, [2] = true }
 
 -- SideMapDB, set up when the game hands over the saved variables (ADDON_LOADED):
 --   hidden = true while /sidemap has the strip turned off
+--   showUnexplored = true while /sidemap unexplored has the app show unexplored land (shaded) without OpenMap
+--   noQuestie, noHandyNotes, noOpenMap = true while /sidemap questie, handynotes or openmap has that one off
+--   pictures = the picture pins' pictures, in number order
 local db
 
 local strip = CreateFrame("Frame", "SideMapStrip", nil) -- no parent, so Alt+Z doesn't hide it
@@ -167,11 +188,12 @@ local charDb -- SideMapCharDB: flights = { [flight point's name] = true } this c
 local MAP_PIN_PICTURE = "a:waypoint-mappin-untracked"
 local FLIGHT_PICTURE = "a:flightmaster"
 local LEARNED = { CURRENT = true, REACHABLE = true, UNREACHABLE = true } -- a flight master's kinds of learned node
-local pictures = { list = {}, number = {} } -- the townsfolk pins' pictures, as of the last full pass: in order, and
+local pictures = { list = {}, number = {} } -- the picture pins' pictures, in number order (SideMapDB.pictures), and
                                             -- each one's number
 
--- One of Questie's modules, or nil when Questie isn't loaded.
+-- One of Questie's modules, or nil when Questie isn't loaded or is switched off.
 local function QuestieModule(name)
+    if db and db.noQuestie then return nil end
     if type(QuestieLoader) ~= "table" or type(QuestieLoader.ImportModule) ~= "function" then return nil end
     local ok, module = pcall(QuestieLoader.ImportModule, QuestieLoader, name)
     return ok and type(module) == "table" and module or nil
@@ -183,20 +205,33 @@ local function QuestieMap()
     return map and type(map.questIdFrames) == "table" and map or nil
 end
 
--- Whether Questie shows a quest's pins at all. It doesn't for a quest you don't track, when its "Hide icons of
--- untracked quests" is on, and then Blizzard's marker mustn't show it either. Asks Questie's own check, which only
--- reads; without Questie, every quest shows.
-local function QuestieShows(questId)
+-- Whether Questie shows a quest's pins at all; where it doesn't, Blizzard's marker mustn't either. Not for a quest
+-- you hid in Questie; nor, while it shows only the focused quest's objectives, another quest still in progress; nor a
+-- quest you don't track, when its "Hide icons of untracked quests" is on, unless it's finished and Questie keeps
+-- untracked turn-ins (QuestieFrame.lua's ShouldBeHidden). Asks Questie's own checks where it has them, which only
+-- read; without Questie, every quest shows.
+local function QuestieShows(questId, done)
     local quest = QuestieModule("QuestieQuest")
     if not quest or type(quest.ShouldShowQuestNotes) ~= "function" then return true end
+    local questieDb = type(Questie) == "table" and type(Questie.db) == "table" and Questie.db or {}
+    local char = type(questieDb.char) == "table" and questieDb.char or {}
+    local profile = type(questieDb.profile) == "table" and questieDb.profile or {}
+    if type(char.hidden) == "table" and char.hidden[questId] then return false end
+    if not done and profile.hideUnfocusedQuestObjectiveIcons and char.TrackerFocus and char.TrackerFocus ~= questId then
+        return false
+    end
     local ok, shows = pcall(quest.ShouldShowQuestNotes, quest, questId)
-    return not ok or shows ~= false
+    if not ok or shows ~= false then return true end
+    if not done or type(quest.KeepsUntrackedTurnIn) ~= "function" then return false end
+    local kept, keeps = pcall(quest.KeepsUntrackedTurnIn, questId)
+    return kept and keeps == true
 end
 
 -- The picture Questie draws for each pin type, as your Questie options set it (Questie.usedIcons): the app draws the
 -- same. As tips, "<type> <file>" ("1 node": kill objectives as dots), sent as if they were a map's under the number
 -- ICONS. Only pictures from Questie's Icons folder; for any other the app keeps the default.
 local function IconChoices()
+    if db and db.noQuestie then return nil end
     local used = type(Questie) == "table" and Questie.usedIcons
     if type(used) ~= "table" then return nil end
     local texts = {}
@@ -228,6 +263,7 @@ local function PlayerTips()
         end
     end
     if type(rank) == "number" and rank > 0 then texts[#texts + 1] = "fishing " .. rank end
+    if db and db.showUnexplored then texts[#texts + 1] = "unexplored 1" end -- /sidemap unexplored
     return texts
 end
 
@@ -287,11 +323,19 @@ local function Pin(spot, tip)
         math.floor(color / 256), color % 256, tip }
 end
 
--- Game text as plain text: no color codes, pictures or line breaks.
+-- A picture pin's spot: picture n (0-119) as icon 32-61, the overlay bits counting thirties (on picture pins they
+-- aren't Questie's bag or cog).
+local function PictureSpot(n, spot)
+    spot.icon, spot.overlay = TOWNSFOLK + n % 30, math.floor(n / 30)
+    return spot
+end
+
+-- Game text as plain text: no color codes, pictures or line breaks, and a link (an item's, say) its name alone.
 local function Plain(text)
     if type(text) ~= "string" or Secret(text) then return "" end
     text = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:]*:", ""):gsub("|r", "")
     text = text:gsub("|T.-|t", ""):gsub("|A.-|a", ""):gsub("|n", " "):gsub("[\r\n]", " ")
+    text = text:gsub("|H.-|h(.-)|h", "%1")
     return text
 end
 
@@ -394,7 +438,9 @@ local function CorpseOn(map)
     elseif type(a) == "number" then
         x, y = a, b
     end
-    if type(x) == "number" and type(y) == "number" and not Secret(x) and not Secret(y) and (x > 0 or y > 0) then
+    -- (0, 0) is none; off the map's edges (a corpse outside a city, on the city's map) is a map further up
+    if type(x) == "number" and type(y) == "number" and not Secret(x) and not Secret(y) and (x > 0 or y > 0)
+        and x >= 0 and x <= 1 and y >= 0 and y <= 1 then
         return x, y
     end
 end
@@ -434,6 +480,304 @@ local function KnownMaps()
         end
     end
     return list
+end
+
+-- HandyNotes' pins, as its world map shows them (HandyNotes.lua's RefreshPlugin): each plugin you have on is asked
+-- for a map's pins (GetNodes2), and applies its own filters; a zone's pin a plugin puts on a continent is placed there
+-- by HereBeDragons, as HandyNotes does. A sweep of every map takes some 40 ms, so they're read in the background, as
+-- many maps an update as fit in HN_BUDGET: all of them at first (yours first) and whenever HandyNotes or a plugin says
+-- something changed, and your map's again every HN_REREAD seconds (Traveler's timers). Their tooltips are the
+-- plugins' own, read off GameTooltip from OnEnter on an invisible stand-in pin before the screen redraws: as many as
+-- fit in what's left of the budget, never while a tooltip is up (it's yours) or in combat.
+local HN_REREAD = 5
+local HN_BUDGET = 2 -- milliseconds an update may spend reading HandyNotes, at least one map when one is waiting
+local HN_GLOW = "Artifacts-PerkRing-WhiteGlow" -- the Frost Forever plugins' glow round a pin (their Pins.lua)
+local hn = { pins = {}, queue = {}, queued = {}, tips = {}, tipQueue = {}, tipQueued = {}, age = 0 }
+
+local function HandyNotesOn()
+    if db and db.noHandyNotes then return nil end
+    local handy = _G.HandyNotes
+    if type(handy) ~= "table" or type(handy.plugins) ~= "table" or type(handy.db) ~= "table"
+        or type(handy.db.profile) ~= "table" then
+        return nil
+    end
+    local ok, on = pcall(handy.IsEnabled, handy)
+    return ok and on and handy or nil
+end
+
+-- The dungeon you're in, as ForeverDungeonJournal maps it (the game has no dungeon maps on Forever), for the app: its
+-- name, the floor the journal's map last showed, each floor (the game's old tiles, or one picture of the journal's,
+-- cropped) with the journal's patches on it, then the bosses and the entrance, all placed by fractions of the 3:2 map.
+-- Empty out of one, and without the journal.
+local function Fraction(v) return type(v) == "number" and v >= 0 and v <= 1 end
+local function DungeonTips()
+    local fdj = _G.ForeverDungeonJournal_NS
+    if not IsInInstance() or type(fdj) ~= "table" or type(fdj.CurrentDungeon) ~= "function"
+        or type(fdj.DUNGEON_MAPS) ~= "table" then
+        return {}
+    end
+    local okName, name = pcall(fdj.CurrentDungeon)
+    local data = okName and type(name) == "string" and fdj.DUNGEON_MAPS[name]
+    if type(data) ~= "table" or type(data.floors) ~= "table" or #data.floors == 0 then return {} end
+    local okStart, start = false, nil
+    if type(fdj.SavedMapFloor) == "function" then okStart, start = pcall(fdj.SavedMapFloor, name, data) end
+    local tips = { Cut("dungeon " .. Plain(name), TIP_MOST), "start " .. (okStart and tonumber(start) or 1) }
+    for n, floor in ipairs(data.floors) do
+        floor = type(floor) == "table" and floor or {}
+        if type(floor.tiles) == "string" then
+            tips[#tips + 1] = ("floor %d tiles %s"):format(n, floor.tiles)
+        elseif type(floor.texture) == "string" then
+            tips[#tips + 1] = ("floor %d picture %.4f %.4f %s"):format(n, tonumber(floor.texRight) or 1,
+                tonumber(floor.texBottom) or 1, floor.texture)
+        end
+        for _, patch in ipairs(type(floor.patches) == "table" and floor.patches or {}) do
+            if type(patch) == "table" and type(patch.tex) == "string" and Fraction(patch.x0) and Fraction(patch.y0)
+                and Fraction(patch.x1) and Fraction(patch.y1) then
+                tips[#tips + 1] = ("patch %d %.4f %.4f %.4f %.4f %.2f %s"):format(n, patch.x0, patch.y0, patch.x1,
+                    patch.y1, tonumber(patch.alpha) or 1, patch.tex)
+            end
+        end
+    end
+    for _, boss in ipairs(type(data.bosses) == "table" and data.bosses or {}) do
+        if type(boss) == "table" and type(boss.name) == "string" and Fraction(boss.x) and Fraction(boss.y) then
+            tips[#tips + 1] = Cut(("boss %d %.4f %.4f %s"):format(tonumber(boss.floor) or 1, boss.x, boss.y,
+                Plain(boss.name)), TIP_MOST)
+        end
+    end
+    local door = data.entrance
+    if type(door) == "table" and Fraction(door.x) and Fraction(door.y) then
+        tips[#tips + 1] = ("entrance %d %.4f %.4f"):format(tonumber(door.floor) or 1, door.x, door.y)
+    end
+    return tips
+end
+
+-- The plugins that mark dungeon doors, and boats, zeppelins, skycutters, trams and portals. One you have on shows them
+-- by its own filters, so the app leaves SideMap's own off ("doors 1", "travel 1"); without one, SideMap's own show.
+local DOOR_PLUGINS = { "DungeonRaidLocationsForever", "WoWForever" }
+local TRAVEL_PLUGINS = { "Traveler" }
+local function PluginOn(names)
+    local handy = HandyNotesOn()
+    local enabled = handy and handy.db.profile.enabledPlugins
+    for _, name in ipairs(handy and names or {}) do
+        if type(handy.plugins[name]) == "table" and (type(enabled) ~= "table" or enabled[name]) then return true end
+    end
+    return false
+end
+
+-- One layer of a HandyNotes picture, as the app reads it: the file (a game file's ID, or a path of letters, digits,
+-- _, -, \ and /), its crop, its color as rrggbbaa, its size against the pin, and how it's drawn: n as it is, r cut
+-- round, a added on (a glow).
+local function HnLayer(file, left, right, top, bottom, r, g, b, a, share, mode)
+    if type(file) == "number" then
+        file = tostring(math.floor(file))
+    elseif type(file) == "string" then
+        file = file:gsub("%.%a%a%a$", "") -- the app finds the file's kind itself
+        if not file:match("^[%w_\\/%-]+$") then return nil end
+    else
+        return nil
+    end
+    return ("%s,%.4f,%.4f,%.4f,%.4f,%02x%02x%02x%02x,%.2f,%s"):format(file, left or 0, right or 1, top or 0, bottom or 1,
+        Channel(r), Channel(g), Channel(b), Channel(a), share, mode)
+end
+
+-- The Frost Forever plugins paint art into the ring HandyNotes draws for them, and a glow round some (their Pins.lua):
+-- read off a spare texture through the plugin's own calls. The glow, the art, and whether the art fills the pin (the
+-- ring then hidden); nothing for any other plugin.
+local spare
+local function FrostLayers(handler, map, coord)
+    if type(handler.FindNode) ~= "function" or type(handler.SetArt) ~= "function" then return nil end
+    local ok, node = pcall(handler.FindNode, map, coord)
+    if not ok or node == nil then return nil end
+    spare = spare or CreateFrame("Frame"):CreateTexture()
+    spare:SetTexture(nil)
+    if not pcall(handler.SetArt, spare, node) then return nil end
+    local left, top, _, _, _, _, right, bottom = spare:GetTexCoord()
+    local round = type(handler.RoundArt) == "function" and select(2, pcall(handler.RoundArt, node)) == true
+    local art = HnLayer(spare:GetTexture(), left, right, top, bottom, 1, 1, 1, 1,
+        round and 1 or tonumber(handler.ART_SIZE) or 0.6, "r")
+    local glow
+    local okAura, r, g, b = false, nil, nil, nil
+    if type(handler.Aura) == "function" then okAura, r, g, b = pcall(handler.Aura, node) end
+    local info = okAura and r and type(C_Texture) == "table" and C_Texture.GetAtlasInfo(HN_GLOW)
+    if info then
+        glow = HnLayer(info.file or info.filename, info.leftTexCoord, info.rightTexCoord, info.topTexCoord,
+            info.bottomTexCoord, r, g, b, 0.9, 1.7, "a")
+    end
+    return glow, art, round
+end
+
+-- A pin's picture as one reference: "h:<scale>;<layer>;<layer>...", bottom layer first.
+local function HnPicture(handy, handler, icon, scale, map, coord)
+    local base
+    if type(icon) == "table" then
+        base = HnLayer(icon.icon, icon.tCoordLeft, icon.tCoordRight, icon.tCoordTop, icon.tCoordBottom, icon.r, icon.g,
+            icon.b, icon.a, 1, "n")
+    else
+        base = HnLayer(icon, 0, 1, 0, 1, 1, 1, 1, 1, 1, "n")
+    end
+    local glow, art, round = FrostLayers(handler, map, coord)
+    local layers = {}
+    if glow then layers[#layers + 1] = glow end
+    if base and not round then layers[#layers + 1] = base end
+    if art then layers[#layers + 1] = art end
+    if #layers == 0 then return nil end
+    return ("h:%.2f;%s"):format((tonumber(handy.db.profile.icon_scale) or 1) * (tonumber(scale) or 1),
+        table.concat(layers, ";"))
+end
+
+local function HnQueue(map)
+    if not hn.queued[map] then
+        hn.queued[map] = true
+        hn.queue[#hn.queue + 1] = map
+    end
+end
+
+local function HnAll()
+    if not known or #known == 0 then known = KnownMaps() end
+    if sent.map ~= 0 then HnQueue(sent.map) end
+    HnQueue(AZEROTH)
+    for _, map in ipairs(known) do HnQueue(map) end
+end
+
+-- One map's pins from every plugin you have on, and their tooltips queued for reading.
+local function HnRead(handy, map)
+    local profile, list = handy.db.profile, {}
+    local hbd = type(LibStub) == "function" and LibStub("HereBeDragons-2.0", true)
+    for name, handler in pairs(handy.plugins) do
+        if type(handler) == "table" and (type(profile.enabledPlugins) ~= "table" or profile.enabledPlugins[name]) then
+            local nodes = {}
+            pcall(function()
+                for coord, from, icon, scale in handler:GetNodes2(map, false) do
+                    nodes[#nodes + 1] = { coord, from, icon, scale }
+                end
+            end)
+            for _, node in ipairs(nodes) do
+                local coord, from = node[1], type(node[2]) == "number" and node[2] or map
+                local x, y
+                if type(coord) == "number" then x, y = math.floor(coord / 10000) / 10000, (coord % 10000) / 10000 end
+                if x and from ~= map then
+                    local ok, tx, ty = false, nil, nil
+                    if hbd then ok, tx, ty = pcall(hbd.TranslateZoneCoordinates, hbd, x, y, from, map) end
+                    x, y = ok and tx or nil, ok and ty or nil
+                end
+                if x and (not y or x < 0 or x > 1 or y < 0 or y > 1) then x = nil end -- off this map: HandyNotes can't show it either
+                local picture = x and y and HnPicture(handy, handler, node[3], node[4], from, coord)
+                if picture then
+                    local key = "hn " .. name .. " " .. from .. " " .. coord
+                    list[#list + 1] = { x = x * 100, y = y * 100, picture = picture, key = key, plugin = name }
+                    if not hn.tipQueued[key] then
+                        hn.tipQueued[key] = true
+                        hn.tipQueue[#hn.tipQueue + 1] = { key = key, handler = handler, map = from, coord = coord,
+                            plugin = name }
+                    end
+                end
+            end
+        end
+    end
+    hn.pins[map] = list
+end
+
+-- A plugin's tooltip lines as a tip, its first line the title. Left out, as they mean nothing in the app: blank lines,
+-- click hints, the plugin's name as a header, and the map's name with the pin's place on it.
+local function HnTipText(lines, plugin)
+    local kept = {}
+    for _, line in ipairs(lines) do
+        local text = line:match("^%s*(.-)%s*$")
+        if text ~= "" and not text:lower():find("click") and not text:find("^HandyNotes")
+            and not text:find("%d%s*[,/]%s*%-?%d+%.?%d*$") then
+            kept[#kept + 1] = text
+        end
+    end
+    if #kept == 0 then return TipText(plugin, "") end
+    return TipText(kept[1], table.concat(kept, "\n", 2))
+end
+
+local stand
+local function HnReadTip(entry)
+    if not stand then
+        stand = CreateFrame("Frame", nil, UIParent)
+        stand:SetSize(12, 12)
+        stand:SetPoint("CENTER", UIParent, "CENTER") -- some plugins ask where the pin is, to put the tooltip beside it
+        stand:SetAlpha(0)
+        stand:EnableMouse(false)
+        stand.texture = stand:CreateTexture()
+    end
+    local lines = {}
+    if pcall(entry.handler.OnEnter, stand, entry.map, entry.coord) then
+        for i = 1, GameTooltip:NumLines() do
+            local left, right = _G["GameTooltipTextLeft" .. i], _G["GameTooltipTextRight" .. i]
+            local l = Plain(left and left:GetText()):match("^%s*(.-)%s*$")
+            local r = right and right:IsShown() and Plain(right:GetText()):match("^%s*(.-)%s*$") or ""
+            if r ~= "" then l = l == "" and r or (l .. (l:find(":$") and " " or ": ") .. r) end -- (" " on the left: none)
+            lines[#lines + 1] = l
+        end
+    end
+    if type(entry.handler.OnLeave) == "function" then pcall(entry.handler.OnLeave, stand, entry.map, entry.coord) end
+    GameTooltip:Hide()
+    hn.tips[entry.key] = HnTipText(lines, entry.plugin)
+end
+
+-- Each update: maps' pins, then tooltips, as many as fit in HN_BUDGET. With HandyNotes off, its pins go.
+local function HnStep(elapsed, playerMap)
+    local handy = HandyNotesOn()
+    if not handy then
+        hn.pins, hn.started = {}, false
+        return
+    end
+    if not hn.hooked then -- every change goes through these: a plugin's own, and a plugin switched on or off
+        hn.hooked = true
+        if type(handy.UpdatePluginMap) == "function" then hooksecurefunc(handy, "UpdatePluginMap", HnAll) end
+        if type(handy.UpdateWorldMap) == "function" then hooksecurefunc(handy, "UpdateWorldMap", HnAll) end
+    end
+    if not hn.started then
+        hn.started = true
+        HnAll()
+    end
+    hn.age = hn.age + elapsed
+    if hn.age >= HN_REREAD and playerMap ~= 0 then
+        hn.age = 0
+        HnQueue(playerMap)
+    end
+    local start = debugprofilestop()
+    local function TimeLeft() return debugprofilestop() - start < HN_BUDGET end
+    repeat
+        local map = table.remove(hn.queue, 1)
+        if not map then break end
+        hn.queued[map] = nil
+        HnRead(handy, map)
+    until not TimeLeft()
+    if type(GameTooltip) ~= "table" or GameTooltip:IsShown() or InCombatLockdown()
+        or (GameTooltip.IsForbidden and GameTooltip:IsForbidden()) then
+        return
+    end
+    while TimeLeft() do
+        local entry = table.remove(hn.tipQueue, 1)
+        if not entry then break end
+        hn.tipQueued[entry.key] = nil
+        HnReadTip(entry)
+    end
+end
+
+-- Gives each picture in use a number that never changes: a new one goes on the end, in name order with the others new
+-- this pass, or, with all 120 taken, takes the number of one no longer in use (known only on a full pass, which sees
+-- every map). Kept in SideMapDB, so after a reload the numbers, and the app's pictures, are still right.
+local function NumberPictures(seen, full)
+    local new = {}
+    for picture in pairs(seen) do
+        if not pictures.number[picture] then new[#new + 1] = picture end
+    end
+    table.sort(new)
+    local free = 1 -- where to look for a number no longer in use
+    for _, picture in ipairs(new) do
+        local n = #pictures.list + 1
+        if n > TOWNSFOLK_PICTURES then
+            while full and free <= #pictures.list and seen[pictures.list[free]] do free = free + 1 end
+            if not full or free > #pictures.list then break end
+            n, free = free, free + 1
+            pictures.number[pictures.list[n]] = nil
+        end
+        pictures.list[n], pictures.number[picture] = picture, n - 1
+    end
 end
 
 -- The pins Questie shows on every map's world map (only your map's, unless full), plus Blizzard's markers for quests
@@ -477,8 +821,8 @@ local function ReadAll(playerMap, full)
         end
     end
 
-    -- Townsfolk: the vendors, trainers, flight masters ... you've switched on in Questie's map menu. On a full pass
-    -- their pictures are listed afresh first, so every pin has its number.
+    -- Townsfolk: the vendors, trainers, flight masters ... you've switched on in Questie's map menu. Their pictures,
+    -- and every other picture pin's, are numbered first, so every pin has its number.
     local manual = questie and type(questie.manualFrames) == "table" and questie.manualFrames or {}
     local function EachManual(visit)
         for _, byId in pairs(manual) do
@@ -489,32 +833,46 @@ local function ReadAll(playerMap, full)
             end
         end
     end
-    if full then
-        local seen = { [MAP_PIN_PICTURE] = true, [FLIGHT_PICTURE] = true }
-        for _, nodes in pairs(taxis) do
+    local seen = { [MAP_PIN_PICTURE] = true, [FLIGHT_PICTURE] = true }
+    for map, nodes in pairs(taxis) do
+        if full or map == playerMap then
             for _, node in ipairs(nodes) do seen[FlightPicture(node)] = true end
         end
-        EachManual(function(frame)
-            local picture = Picture(frame.data.Icon)
-            if picture then seen[picture] = true end
-        end)
-        local list, number = {}, {}
-        for picture in pairs(seen) do list[#list + 1] = picture end
-        table.sort(list)
-        for i = #list, TOWNSFOLK_PICTURES + 1, -1 do list[i] = nil end
-        for i, picture in ipairs(list) do number[picture] = i - 1 end
-        pictures.list, pictures.number = list, number
     end
+    EachManual(function(frame)
+        local picture = Picture(frame.data.Icon)
+        if picture then seen[picture] = true end
+    end)
+    for map, list in pairs(hn.pins) do
+        if full or map == playerMap then
+            for _, pin in ipairs(list) do seen[pin.picture] = true end
+        end
+    end
+    NumberPictures(seen, full)
     EachManual(function(frame)
         local data, tex = frame.data, frame.texture or {}
         local n = pictures.number[Picture(data.Icon) or ""]
         if n then
-            Add(For(frame.UiMapID), { x = frame.x, y = frame.y, icon = TOWNSFOLK + n, overlay = 0, r = tex.r, g = tex.g,
-                b = tex.b }, "townsfolk " .. tostring(data.spawnType) .. " " .. tostring(data.id), function()
+            Add(For(frame.UiMapID), PictureSpot(n, { x = frame.x, y = frame.y, r = tex.r, g = tex.g, b = tex.b }),
+                "townsfolk " .. tostring(data.spawnType) .. " " .. tostring(data.id), function()
                 return TownsfolkText(data)
             end)
         end
     end)
+
+    -- HandyNotes' pins, as last read in the background (HnStep), on the maps this pass reads
+    for map, list in pairs(hn.pins) do
+        if full or map == playerMap then
+            for _, pin in ipairs(list) do
+                local n = pictures.number[pin.picture]
+                if n then
+                    Add(For(map), PictureSpot(n, { x = pin.x, y = pin.y }), pin.key, function()
+                        return hn.tips[pin.key] or TipText(pin.plugin, "")
+                    end)
+                end
+            end
+        end
+    end
 
     if questie then
         for questId, names in pairs(questie.questIdFrames) do
@@ -570,8 +928,8 @@ local function ReadAll(playerMap, full)
                     and (side == 0 or mine == nil or side == mine) then
                     local learned = node.isUndiscovered ~= true and (next(flights) == nil or flights[name] == true)
                     local shade = learned and 1 or 0.45
-                    Add(For(map), { x = x * 100, y = y * 100, icon = TOWNSFOLK + n, overlay = 0, r = shade, g = shade,
-                        b = shade }, "flight " .. tostring(node.nodeID or name), function()
+                    Add(For(map), PictureSpot(n, { x = x * 100, y = y * 100, r = shade, g = shade, b = shade }),
+                        "flight " .. tostring(node.nodeID or name), function()
                         return TipText(name, learned and "Flight point" or "Flight point, not learned")
                     end)
                 end
@@ -587,17 +945,21 @@ local function ReadAll(playerMap, full)
         local x, y = Position(okPoint and type(point) == "table" and point.position)
         local n = pictures.number[MAP_PIN_PICTURE]
         if type(map) == "number" and x and n and (full or map == playerMap) then
-            Add(For(map), { x = x * 100, y = y * 100, icon = TOWNSFOLK + n, overlay = 0 }, "map pin", function()
+            Add(For(map), PictureSpot(n, { x = x * 100, y = y * 100 }), "map pin", function()
                 return TipText("Map pin", "")
             end)
         end
     end
     for map, list in pairs(markers) do
-        if full or map == playerMap then
+        local okInfo, info = pcall(C_Map.GetMapInfo, map)
+        local shows = not (okInfo and type(info) == "table" and NO_QUEST_MARKERS[info.mapType])
+        if shows and (full or map == playerMap) then
             for _, quest in ipairs(list) do
                 local id = quest.questID
-                if id and quest.x and quest.y and not (pinned[map] and pinned[map][id]) and QuestieShows(id) then
-                    local done = C_QuestLog.IsComplete and C_QuestLog.IsComplete(id)
+                -- A map indicator quest the game's map leaves out too.
+                local done = id and C_QuestLog.IsComplete and C_QuestLog.IsComplete(id)
+                if id and quest.x and quest.y and not quest.isMapIndicatorQuest and not (pinned[map] and pinned[map][id])
+                    and QuestieShows(id, done) then
                     Add(For(map), { x = quest.x * 100, y = quest.y * 100, overlay = 0,
                         icon = done and BLIZZARD_MARKER_DONE or BLIZZARD_MARKER }, id .. " marker", function()
                         local lines = {}
@@ -657,7 +1019,10 @@ local function Lists(got)
     for i, key in ipairs(keys) do numbers[key], texts[i] = i - 1, got.texts[key] end
     local spots = {}
     for _, spot in ipairs(got.spots) do
-        if numbers[spot.key] then spots[#spots + 1] = spot end
+        -- Only spots on the map: one off its edges can't be sent, and would stop every map after it going out
+        if numbers[spot.key] and spot.x >= 0 and spot.x <= 100 and spot.y >= 0 and spot.y <= 100 then
+            spots[#spots + 1] = spot
+        end
     end
     for i, spot in ipairs(Thin(spots, keys)) do list[i] = Pin(spot, numbers[spot.key]) end
     table.sort(list, function(a, b)
@@ -669,11 +1034,19 @@ local function Lists(got)
     return list, texts
 end
 
--- Updates needed to send every pin and every tip once.
-local function PassLength(subject)
-    local parts = 0
-    for _, text in ipairs(subject.tips.list) do parts = parts + math.max(1, math.ceil(#text / TIP_CHUNK)) end
-    return math.max(math.ceil(#subject.list / PINS_PER_UPDATE), parts, 1)
+local function Copy(list)
+    local copy = {}
+    for i, v in ipairs(list) do copy[i] = v end
+    return copy
+end
+
+-- Every pin and tip of a map owed to the app again: a new set, or a map you've walked into. A set with no pins is
+-- owed one slot all the same, so the app learns it's empty.
+local function SendAll(subject)
+    subject.pinsOwed = math.max(1, math.ceil(#subject.list / PINS_PER_SLOT))
+    local tips = subject.tips
+    tips.unsent, tips.unsentCount = {}, #tips.list
+    for i = 1, #tips.list do tips.unsent[i] = true end
 end
 
 local function Queued(tips, i)
@@ -684,12 +1057,14 @@ local function Queued(tips, i)
 end
 
 -- Takes a map's freshly read pins and tips. A changed pin list starts a new set; with the same pins, a tip whose text
--- changed (progress, mostly) goes out next.
+-- changed (progress, mostly) goes out next, and a list that grew or shrank (pictures, explored land) keeps its set, so
+-- the app keeps the tips it has. A map's first set is a random number: after a reload, the app can't take a new set
+-- for the one it already has.
 local function Update(map, list, texts)
     local subject = subjects[map]
     if not subject then
-        subject = { set = 0, list = {}, next = 1, due = 0,
-            tips = { list = {}, stamps = {}, queue = {}, next = 1, part = 0 } }
+        subject = { set = math.random(0, 255), list = {}, next = 1, pinsOwed = 0,
+            tips = { list = {}, stamps = {}, queue = {}, next = 1, offset = 0, unsent = {}, unsentCount = 0 } }
         subjects[map] = subject
         order[#order + 1] = map
     end
@@ -697,18 +1072,27 @@ local function Update(map, list, texts)
     for i, pin in ipairs(list) do parts[i] = string.char(unpack(pin)) end
     local signature = table.concat(parts)
     local tips = subject.tips
-    if signature ~= subject.signature or #texts ~= #tips.list then -- (only ICONS changes tips without pins)
+    if signature ~= subject.signature then
         subject.set = (subject.set + 1) % 256
         subject.list, subject.signature, subject.next = list, signature, 1
-        tips.list, tips.stamps, tips.queue, tips.next, tips.current = texts, {}, {}, 1, nil
+        tips.list, tips.stamps, tips.queue, tips.next, tips.current = Copy(texts), {}, {}, 1, nil
         for i = 1, #texts do tips.stamps[i] = 0 end
-        subject.due = PassLength(subject)
+        SendAll(subject)
         return
     end
+    for i = #tips.list, #texts + 1, -1 do -- off the end of a shorter list (its stamp stays: should the list grow
+        tips.list[i] = nil                  -- again, the new tip's is new to an app that missed the shrinking)
+        if tips.unsent[i] then tips.unsent[i], tips.unsentCount = nil, tips.unsentCount - 1 end
+        if tips.current == i then tips.current = nil end
+    end
+    for k = #tips.queue, 1, -1 do
+        if tips.queue[k] > #texts then table.remove(tips.queue, k) end
+    end
+    if tips.next > #texts then tips.next = 1 end
     for i, text in ipairs(texts) do
         if text ~= tips.list[i] then
             tips.list[i] = text
-            tips.stamps[i] = (tips.stamps[i] + 1) % 256
+            tips.stamps[i] = tips.stamps[i] and (tips.stamps[i] + 1) % 256 or 0
             if tips.current == i then tips.current = nil end -- partly sent: start it again with the new text
             if not Queued(tips, i) then tips.queue[#tips.queue + 1] = i end
         end
@@ -717,7 +1101,7 @@ end
 
 -- Rereads the pins: your map every time, every map on a full pass. A map that had pins and has none now still
 -- gets an update, so the app clears it. A map you've just walked into is sent whole again, first. Questie's pin
--- pictures are reread on full passes too.
+-- pictures are reread on full passes too; the townsfolk pins' pictures go whenever a new one comes.
 local function Refresh(playerMap, entered)
     passes = passes + 1
     local full = passes % FULL_EVERY == 1
@@ -732,32 +1116,58 @@ local function Refresh(playerMap, entered)
     for map, got in pairs(found) do Update(map, Lists(got)) end
     local icons = full and IconChoices()
     if icons then Update(ICONS, {}, icons) end
-    if full and (#pictures.list > 0 or subjects[PICTURES]) then Update(PICTURES, {}, pictures.list) end
+    if #pictures.list > 0 or subjects[PICTURES] then Update(PICTURES, {}, pictures.list) end
     if full then
-        Update(PLAYER, {}, PlayerTips())
+        local tips = PlayerTips()
+        if PluginOn(DOOR_PLUGINS) then tips[#tips + 1] = "doors 1" end
+        if PluginOn(TRAVEL_PLUGINS) then tips[#tips + 1] = "travel 1" end
+        Update(PLAYER, {}, tips)
+        local dungeon = DungeonTips()
+        if #dungeon > 0 or subjects[DUNGEON] then Update(DUNGEON, {}, dungeon) end
         explored = explored or ExploredTips()
         Update(EXPLORED, {}, explored)
     end
     local mine = subjects[playerMap]
-    if entered and mine then mine.due = math.max(mine.due, PassLength(mine)) end
+    if entered and mine then SendAll(mine) end
 end
 
--- Which map this update is about: your map while it has something new, then any other map with something new, one
--- at a time; otherwise your map every other update and the rest in turn.
+local function TextOwed(subject)
+    return subject.tips.unsentCount > 0 or #subject.tips.queue > 0
+end
+
+local LISTS = { ICONS, PLAYER, PICTURES, EXPLORED } -- smallest first
+
+-- Which map a slot is about: your map while its pins or a changed tip are owed; then the lists the app needs to draw
+-- it; then your map's other tips; then any other map with something owed, one at a time. With nothing owed anywhere,
+-- your map every other slot and the rest in turn (true: going round).
 local function NextSubject(playerMap)
-    local function New(subject) return subject.due > 0 or #subject.tips.queue > 0 end
     local mine = subjects[playerMap]
-    if mine and New(mine) then return mine, playerMap end
+    if mine and (mine.pinsOwed > 0 or #mine.tips.queue > 0) then return mine, playerMap end
+    for _, map in ipairs(LISTS) do
+        if subjects[map] and TextOwed(subjects[map]) then return subjects[map], map end
+    end
+    if mine and TextOwed(mine) then return mine, playerMap end
     for _, map in ipairs(order) do
-        if New(subjects[map]) then return subjects[map], map end
+        local subject = subjects[map]
+        if subject.pinsOwed > 0 or TextOwed(subject) then return subject, map end
     end
     turn = turn + 1
-    if mine and (turn % 2 == 0 or #order < 2) then return mine, playerMap end
+    if mine and (turn % 2 == 0 or #order < 2) then return mine, playerMap, true end
     for _ = 1, #order do
         round = round % #order + 1
-        if order[round] ~= playerMap then return subjects[order[round]], order[round] end
+        if order[round] ~= playerMap then return subjects[order[round]], order[round], true end
     end
-    return mine, playerMap
+    return mine, playerMap, true
+end
+
+-- Whether a slot about this map carries pins, or text where they'd go: pins while any are owed, then text while any
+-- is owed; going round, each in turn. A list has no pins, so always text.
+local function PinsNext(subject, going)
+    if #subject.list == 0 then return false end
+    if subject.pinsOwed > 0 then return true end
+    if not going then return false end
+    subject.flip = not subject.flip
+    return subject.flip
 end
 
 -- The next three pins round a map's list, as the pin header (set, first pin's index and pin count, 2 bytes each) and
@@ -766,19 +1176,20 @@ local function NextPins(subject)
     local list = subject.list
     local first = subject.next - 1
     local bytes = { subject.set, math.floor(first / 256), first % 256, math.floor(#list / 256), #list % 256 }
-    for i = 0, PINS_PER_UPDATE - 1 do
+    for i = 0, PINS_PER_SLOT - 1 do
         local pin = list[(subject.next - 1 + i) % math.max(1, #list) + 1]
         for k = 1, PIN_BYTES do
             bytes[#bytes + 1] = (i < #list and pin) and pin[k] or 0
         end
     end
-    if #list > 0 then subject.next = (subject.next - 1 + PINS_PER_UPDATE) % #list + 1 end
+    if #list > 0 then subject.next = (subject.next - 1 + PINS_PER_SLOT) % #list + 1 end
+    subject.pinsOwed = math.max(0, subject.pinsOwed - 1)
     return bytes
 end
 
--- The next part of a map's tips, as the tip header (tip number, tip count, part and part count, stamp) and up to
--- 16 bytes of its text: changed tips first, then round the list.
-local function NextTip(subject)
+-- The next piece of a map's tips, `size` bytes of it, as the tip header (tip number, tip count, the piece's place in
+-- the text with 4 added when it holds the end, stamp) and the text: changed tips first, then round the list.
+local function NextTip(subject, size)
     local tips = subject.tips
     local count = #tips.list
     if count == 0 then return { 0, 0, 0, 0 }, "" end
@@ -788,55 +1199,86 @@ local function NextTip(subject)
             tips.current = tips.next
             tips.next = tips.next % count + 1
         end
-        tips.part = 0
+        tips.offset = 0
     end
     local i = tips.current
-    local text = tips.list[i]
-    local parts = math.max(1, math.ceil(#text / TIP_CHUNK))
-    local header = { i - 1, count, tips.part * 16 + parts, tips.stamps[i] }
-    local chunk = text:sub(tips.part * TIP_CHUNK + 1, (tips.part + 1) * TIP_CHUNK)
-    tips.part = tips.part + 1
-    if tips.part >= parts then tips.current = nil end
-    return header, chunk
+    local text, from = tips.list[i], tips.offset
+    local last = from + size >= #text
+    tips.offset = from + size
+    if last then
+        tips.current = nil
+        if tips.unsent[i] then tips.unsent[i], tips.unsentCount = nil, tips.unsentCount - 1 end
+    end
+    return { i - 1, count, from + (last and 4 or 0), tips.stamps[i] }, text:sub(from + 1, from + size)
 end
 
 ----------------------------------------------------------------------------------------------------------------------
 -- Sending
 
--- Fletcher-style checksum: the app throws away a strip it caught halfway through a redraw.
+-- Whether the app draws OpenMap's map: OpenMap loaded in game, and not switched off.
+local function OpenMapOn()
+    if db and db.noOpenMap then return false end
+    local loaded = C_AddOns and C_AddOns.IsAddOnLoaded or IsAddOnLoaded
+    return type(loaded) == "function" and loaded("OpenMap") == true
+end
+
+-- Fletcher-style checksum, both sums: the app throws away a strip it caught halfway through a redraw.
 local function Checksum(bytes)
     local a, b = 0, 0
     for _, v in ipairs(bytes) do
         a = (a + v) % 255
         b = (b + a) % 255
     end
-    return b
+    return a, b
+end
+
+-- One slot: the map it's about, then three of its pins and 16 bytes of tip text, or 40 bytes of text with the pin
+-- header's first index TEXT_IN_PINS.
+local function Slot(playerMap)
+    local subject, map, going = NextSubject(playerMap)
+    map = map or 0
+    local bytes = { math.floor(map / 256), map % 256 }
+    local function Add(list)
+        for _, v in ipairs(list) do bytes[#bytes + 1] = v end
+    end
+    local function Text(chunk, from, to)
+        for k = from, to do bytes[#bytes + 1] = chunk:byte(k) or 0 end
+    end
+    if not subject then
+        for _ = 3, SLOT_BYTES do bytes[#bytes + 1] = 0 end
+    elseif PinsNext(subject, going) then
+        Add(NextPins(subject))
+        local header, chunk = NextTip(subject, TIP_CHUNK)
+        Add(header)
+        Text(chunk, 1, TIP_CHUNK)
+    else
+        local count, pinBytes = #subject.list, PINS_PER_SLOT * PIN_BYTES
+        if count == 0 then subject.pinsOwed = 0 end -- (no pins: this slot tells the app so)
+        Add({ subject.set, math.floor(TEXT_IN_PINS / 256), TEXT_IN_PINS % 256, math.floor(count / 256), count % 256 })
+        local header, chunk = NextTip(subject, TEXT_CHUNK)
+        Text(chunk, 1, pinBytes)
+        Add(header)
+        Text(chunk, pinBytes + 1, TEXT_CHUNK)
+    end
+    return bytes
 end
 
 local function Send(elapsed)
     Read()
+    HnStep(elapsed, sent.map)
     pinsAge = pinsAge + elapsed
     if pinsAge >= PIN_REFRESH or sent.map ~= readMap then
         local entered = sent.map ~= readMap
         pinsAge, readMap = 0, sent.map
         Refresh(sent.map, entered)
     end
-    local flags = sent.flags + (questieFound and 0 or NO_QUESTIE)
+    local flags = sent.flags + (questieFound and 0 or NO_QUESTIE) + (OpenMapOn() and 0 or NO_OPENMAP)
     local bytes = { VERSION, sent.counter, math.floor(sent.map / 256), sent.map % 256,
         math.floor(sent.x / 256), sent.x % 256, math.floor(sent.y / 256), sent.y % 256, sent.facing, flags }
-    local subject, map = NextSubject(sent.map)
-    bytes[#bytes + 1], bytes[#bytes + 2] = math.floor((map or 0) / 256), (map or 0) % 256
-    local header, chunk = { 0, 0, 0, 0 }, ""
-    if subject then
-        for _, v in ipairs(NextPins(subject)) do bytes[#bytes + 1] = v end
-        header, chunk = NextTip(subject)
-        subject.due = math.max(0, subject.due - 1)
-    else
-        for _ = 1, 5 + PINS_PER_UPDATE * PIN_BYTES do bytes[#bytes + 1] = 0 end
+    for _ = 1, SLOTS do
+        for _, v in ipairs(Slot(sent.map)) do bytes[#bytes + 1] = v end
     end
-    for _, v in ipairs(header) do bytes[#bytes + 1] = v end
-    for k = 1, TIP_CHUNK do bytes[#bytes + 1] = chunk:byte(k) or 0 end
-    bytes[BYTES] = Checksum(bytes)
+    bytes[#bytes + 1], bytes[#bytes + 2] = Checksum(bytes)
     local bits = {}
     for _, v in ipairs(bytes) do
         for shift = 7, 0, -1 do bits[#bits + 1] = math.floor(v / 2 ^ shift) % 2 end
@@ -851,12 +1293,14 @@ local function Send(elapsed)
     end
 end
 
-local waited = 0
+-- Ten updates a second: the time past each tenth carries on (up to half a tenth), so however frames fall, they
+-- average ten a second.
+local waited, since = 0, 0
 strip:SetScript("OnUpdate", function(_, elapsed)
-    waited = waited + elapsed
+    waited, since = waited + elapsed, since + elapsed
     if waited < RATE then return end
-    Send(waited)
-    waited = 0
+    Send(since)
+    waited, since = math.min(waited - RATE, RATE / 2), 0
 end)
 
 strip:RegisterEvent("ADDON_LOADED")
@@ -890,6 +1334,12 @@ strip:SetScript("OnEvent", function(_, event, name)
     elseif name == "SideMap" then
         SideMapDB = SideMapDB or {}
         db = SideMapDB
+        local kept = {} -- the picture numbers from last time, as long as they still make sense
+        for i, picture in ipairs(type(db.pictures) == "table" and db.pictures or {}) do
+            if type(picture) ~= "string" or pictures.number[picture] or i > TOWNSFOLK_PICTURES then break end
+            kept[i], pictures.number[picture] = picture, i - 1
+        end
+        db.pictures, pictures.list = kept, kept
         SideMapCharDB = SideMapCharDB or {}
         charDb = SideMapCharDB
         charDb.flights = charDb.flights or {}
@@ -900,7 +1350,26 @@ end)
 Fit()
 
 SLASH_SIDEMAP1 = "/sidemap"
+-- What /sidemap questie, handynotes and openmap switch: the saved key, and what the app shows with it off and on.
+local SWITCHES = {
+    questie = { "noQuestie", "Questie off in the app: Blizzard's quest markers instead, as without Questie.",
+        "Questie on in the app." },
+    handynotes = { "noHandyNotes", "HandyNotes off in the app: none of its pins.",
+        "HandyNotes on in the app: the pins of the plugins you have on in it." },
+    openmap = { "noOpenMap", "OpenMap off in the app: the game's own map instead.", "OpenMap on in the app." },
+}
+SWITCHES.hn = SWITCHES.handynotes
+
 SlashCmdList.SIDEMAP = function(msg)
+    msg = (msg or ""):lower():match("^%s*(.-)%s*$")
+    local switch = SWITCHES[msg]
+    if switch then
+        db[switch[1]] = not db[switch[1]] or nil
+        local loaded = msg ~= "openmap" or db.noOpenMap or OpenMapOn()
+        Say(db[switch[1]] and switch[2] or switch[3] .. (loaded and "" or " (OpenMap isn't loaded in game, so the app"
+            .. " draws the game's map.)"))
+        return
+    end
     if msg == "info" then
         local mine = subjects[sent.map]
         local pinCount, mapCount = 0, 0
@@ -910,7 +1379,25 @@ SlashCmdList.SIDEMAP = function(msg)
         Say(("map %d, x %.4f, y %.4f, facing %d/256, flags %d. Here: %d pins, %d tips (set %d). All maps: %d pins on %d"
             .. " maps%s"):format(sent.map, sent.x / 65535, sent.y / 65535, sent.facing, sent.flags,
             mine and #mine.list or 0, mine and #mine.tips.list or 0, mine and mine.set or 0, pinCount, mapCount,
-            questieFound and "" or ", Questie not found"))
+            questieFound and "" or db.noQuestie and ", Questie off" or ", Questie not found"))
+        -- HandyNotes: its pins read here and on every map, and the pictures the app is sent (and how many are still to go)
+        local hnHere, hnAll, hnMaps = #(hn.pins[sent.map] or {}), 0, 0
+        for _, list in pairs(hn.pins) do hnAll, hnMaps = hnAll + #list, hnMaps + 1 end
+        local sending = subjects[PICTURES]
+        Say(HandyNotesOn() and ("HandyNotes: %d pins here, %d on %d maps read (%d to read), %d tooltips to read. %d"
+            .. " pictures, %d still to send"):format(hnHere, hnAll, hnMaps, #hn.queue, #hn.tipQueue,
+            #pictures.list, sending and sending.tips.unsentCount + #sending.tips.queue or 0)
+            or "HandyNotes: off or not loaded")
+        return
+    end
+    if msg == "unexplored" then
+        db.showUnexplored = not db.showUnexplored or nil
+        Say(db.showUnexplored and "unexplored land shown in the app, shaded. (Without OpenMap; OpenMap's own setting"
+            .. " rules its map.)" or "unexplored land hidden in the app, as on the game's map.")
+        return
+    end
+    if msg ~= "" then
+        Say("/sidemap turns the strip on or off. /sidemap info, unexplored, questie, handynotes (or hn), openmap.")
         return
     end
     db.hidden = not db.hidden

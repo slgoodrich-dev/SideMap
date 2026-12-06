@@ -10,15 +10,24 @@ local function check(name, got, want)
 end
 
 local SECRET = {} -- stands for a value the game hides from addons
-local BYTES = 62
+local BYTES = 267
+local SLOTS, SLOT_BYTES = 5, 51 -- each update carries five slots, each about one map
+local TEXT = 65535 -- a slot's first pin index when it carries tip text in place of pins
 local world -- the client the addon is loaded in just now
 
 -- A frame or texture. It keeps what the checks look at and takes the calls that only draw.
 local Widget = {}
 Widget.__index = Widget
-for _, draws in ipairs({ "SetFrameStrata", "SetPoint", "SetSize", "SetSnapToPixelGrid", "SetTexelSnappingBias" }) do
+for _, draws in ipairs({ "SetFrameStrata", "SetSize", "SetSnapToPixelGrid", "SetTexelSnappingBias", "SetAlpha",
+    "EnableMouse" }) do
     Widget[draws] = function() end
 end
+function Widget:SetPoint() self.placed = true end
+function Widget:GetCenter() if self.placed then return 960, 540 end end -- nil, as in the game, until it's placed
+function Widget:SetTexture(file) self.file, self.coords = file, { 0, 0, 0, 1, 1, 0, 1, 1 } end
+function Widget:GetTexture() return self.file end
+function Widget:SetTexCoord(l, r, t, b) self.coords = { l, t, l, b, r, t, r, b } end
+function Widget:GetTexCoord() return table.unpack(self.coords) end
 function Widget:CreateTexture()
     local tex = setmetatable({}, Widget)
     self.textures[#self.textures + 1] = tex
@@ -68,11 +77,14 @@ local function Load(client)
     world.objectives = world.objectives or {}
     world.titles = world.titles or {}
     world.children = world.children or {}
-    local frame
+    world.addons = world.addons or { OpenMap = true } -- the addons loaded in game, besides those faked below
+    local frame -- the strip: the first frame the addon makes
     _G.CreateFrame = function()
-        frame = setmetatable({ textures = {}, scripts = {}, events = {}, shown = true }, Widget)
-        return frame
+        local made = setmetatable({ textures = {}, scripts = {}, events = {}, shown = true }, Widget)
+        frame = frame or made
+        return made
     end
+    _G.UIParent = setmetatable({ textures = {}, placed = true }, Widget)
     _G.GetPhysicalScreenSize = function() return 3840, world.height end
     _G.InCombatLockdown = function() return world.combat == true end
     _G.UnitIsDeadOrGhost = function() return world.dead == true or world.ghost == true end
@@ -91,7 +103,8 @@ local function Load(client)
         GetMapChildrenInfo = function() return world.children end,
         HasUserWaypoint = function() return world.waypoint ~= nil end,
         GetUserWaypoint = function() return world.waypoint end,
-        GetMapInfo = function(map) return { mapID = map, parentMapID = world.parents and world.parents[map] or 0 } end,
+        GetMapInfo = function(map) return { mapID = map, parentMapID = world.parents and world.parents[map] or 0,
+            mapType = world.types and world.types[map] or 3 } end,
         GetMapInfoAtPosition = function(map) return world.zoneAt and world.zoneAt[map] and { mapID = world.zoneAt[map] } end,
     }
     _G.C_QuestLog = {
@@ -104,8 +117,10 @@ local function Load(client)
     if world.questie then
         _G.QuestieLoader = { ImportModule = function(_, name)
             if name == "QuestieMap" then return world.questie end
-            if name == "QuestieQuest" then -- Questie's own check: a quest you don't track, when it hides those
-                return { ShouldShowQuestNotes = function(_, id) return not (world.untracked and world.untracked[id]) end }
+            if name == "QuestieQuest" then -- Questie's own checks: a quest you don't track, when it hides those; and
+                -- a finished one whose turn-in pin it keeps anyway
+                return { ShouldShowQuestNotes = function(_, id) return not (world.untracked and world.untracked[id]) end,
+                    KeepsUntrackedTurnIn = function(id) return world.keepsTurnIn and world.complete[id] or false end }
             end
             return {}
         end }
@@ -122,12 +137,98 @@ local function Load(client)
     _G.NumTaxiNodes = function() return #(world.taxiMap or {}) end
     _G.TaxiNodeName = function(i) return world.taxiMap[i][1] end
     _G.TaxiNodeGetType = function(i) return world.taxiMap[i][2] end
-    _G.Questie = world.usedIcons and { usedIcons = world.usedIcons } or nil
+    _G.Questie = (world.usedIcons or world.questieDb) and { usedIcons = world.usedIcons, db = world.questieDb } or nil
+    _G.ForeverDungeonJournal_NS = world.journal -- ForeverDungeonJournal: its maps of the dungeons
     _G.UnitLevel = function() return world.level or 1 end
     _G.C_SkillInfo = { GetSkillLineInfoByID = function(id)
         if id == 356 and world.fishing then return { name = "Fishing", rank = world.fishing } end
     end }
     _G.C_MapExplorationInfo = { GetExploredMapTextures = function(map) return world.explored and world.explored[map] or {} end }
+    _G.debugprofilestop = function() return world.ms or 0 end
+    _G.C_AddOns = { IsAddOnLoaded = function(name) return world.addons[name] == true, world.addons[name] == true end } -- the game's clock in milliseconds: still, unless a read costs
+    _G.hooksecurefunc = function(t, name, after)
+        local before = t[name]
+        t[name] = function(...)
+            before(...)
+            after(...)
+        end
+    end
+    -- GameTooltip, as plugins write into it: lines, owned by a frame, shown or not
+    local tip = { lines = {}, shown = world.tooltipUp == true }
+    _G.GameTooltip = {
+        SetOwner = function(_, owner) tip.lines, tip.owner = {}, owner end,
+        ClearAllPoints = function() end,
+        AddLine = function(_, text) tip.lines[#tip.lines + 1] = { text } end,
+        AddDoubleLine = function(_, left, right) tip.lines[#tip.lines + 1] = { left, right } end,
+        NumLines = function() return #tip.lines end,
+        Show = function() tip.shown = true end,
+        Hide = function() tip.shown = false end,
+        IsShown = function() return tip.shown end,
+    }
+    world.tip = tip
+    for i = 1, 30 do
+        _G["GameTooltipTextLeft" .. i] = { GetText = function() return tip.lines[i] and tip.lines[i][1] end }
+        _G["GameTooltipTextRight" .. i] = { GetText = function() return tip.lines[i] and tip.lines[i][2] end,
+            IsShown = function() return tip.lines[i] and tip.lines[i][2] ~= nil end }
+    end
+    _G.C_Texture = { GetAtlasInfo = function(atlas)
+        if atlas == "Artifacts-PerkRing-WhiteGlow" then
+            return { file = 1121272, leftTexCoord = 0.5, rightTexCoord = 0.75, topTexCoord = 0, bottomTexCoord = 0.25 }
+        end
+    end }
+    -- HereBeDragons, which HandyNotes loads: Durotar (1411) sits on Kalimdor (1414) from 0.5,0.4 to 0.7,0.6
+    _G.LibStub = function(name)
+        if name == "HereBeDragons-2.0" then
+            return { TranslateZoneCoordinates = function(_, x, y, from, to)
+                if from == 1411 and to == 1414 then return 0.5 + x * 0.2, 0.4 + y * 0.2 end
+                if from == 1414 and to == 1411 then return (x - 0.5) / 0.2, (y - 0.4) / 0.2 end -- off Durotar's edges
+            end }
+        end
+    end
+    -- HandyNotes and its plugins: world.handy = { enabled, scale, plugins = { name = { off, nodes = { [map] =
+    -- { { coord, map2, icon, scale } } }, tips = { [coord] = { { left, right } } }, frost = { [coord] = node } } } }
+    _G.HandyNotes = nil
+    if world.handy then
+        local hn = { plugins = {}, db = { profile = { enabled = world.handy.enabled ~= false,
+            icon_scale = world.handy.scale or 1, enabledPlugins = {} } } }
+        function hn.IsEnabled() return hn.db.profile.enabled end
+        function hn.UpdatePluginMap() end
+        function hn.UpdateWorldMap() end
+        for name, plugin in pairs(world.handy.plugins) do
+            hn.db.profile.enabledPlugins[name] = not plugin.off
+            local handler = {}
+            function handler.GetNodes2(_, map)
+                world.ms = (world.ms or 0) + (world.handy.cost or 0) -- what reading a map costs, in milliseconds
+                local list, i = plugin.nodes[map] or {}, 0
+                return function()
+                    i = i + 1
+                    local n = list[i]
+                    if n then return n[1], n[2], n[3], n[4], 1 end
+                end
+            end
+            function handler.OnEnter(self, _, coord)
+                if plugin.asksWhere and self:GetCenter() > 0 then end -- as the dungeon plugin: errors with no place
+                GameTooltip:SetOwner(self)
+                for _, line in ipairs(plugin.tips and plugin.tips[coord] or {}) do
+                    if line[2] then GameTooltip:AddDoubleLine(line[1], line[2]) else GameTooltip:AddLine(line[1]) end
+                end
+                GameTooltip:Show()
+            end
+            function handler.OnLeave() GameTooltip:Hide() end
+            if plugin.frost then -- as the Frost Forever plugins: the art Pins.lua paints into the ring
+                handler.ART_SIZE = 0.74
+                function handler.FindNode(_, coord) return plugin.frost[coord] end
+                function handler.SetArt(texture, node)
+                    texture:SetTexture(node.art)
+                    texture:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                end
+                function handler.RoundArt() return false end
+                function handler.Aura(node) if node.aura then return 0.75, 0.3, 1 end end
+            end
+            hn.plugins[name] = handler
+        end
+        _G.HandyNotes = hn
+    end
     dofile("SideMap.lua")
     frame.scripts.OnEvent(frame, "ADDON_LOADED", "SideMap")
     return frame
@@ -160,47 +261,75 @@ local function Decode(frame)
         bytes[i + 1] = v
     end
     local a, b = 0, 0
-    for i = 1, BYTES - 1 do a = (a + bytes[i]) % 255; b = (b + a) % 255 end
-    if b ~= bytes[BYTES] then return nil, "bad checksum" end
+    for i = 1, BYTES - 2 do a = (a + bytes[i]) % 255; b = (b + a) % 255 end
+    if a ~= bytes[BYTES - 1] or b ~= bytes[BYTES] then return nil, "bad checksum" end
     local got = { version = bytes[1], counter = bytes[2], map = bytes[3] * 256 + bytes[4],
         x = (bytes[5] * 256 + bytes[6]) / 65535, y = (bytes[7] * 256 + bytes[8]) / 65535,
-        facing = bytes[9], flags = bytes[10], subject = bytes[11] * 256 + bytes[12], set = bytes[13],
-        first = bytes[14] * 256 + bytes[15], count = bytes[16] * 256 + bytes[17], pins = {} }
-    for i = 0, 2 do
-        local at = 18 + i * 8
-        if i < got.count then
-            local color = bytes[at + 5] * 256 + bytes[at + 6]
-            got.pins[#got.pins + 1] = { index = (got.first + i) % got.count,
-                x = (bytes[at] * 256 + bytes[at + 1]) / 65535 * 100, y = (bytes[at + 2] * 256 + bytes[at + 3]) / 65535 * 100,
-                icon = bytes[at + 4] % 64, overlay = math.floor(bytes[at + 4] / 64),
-                r = math.floor(color / 2048), g = math.floor(color / 32) % 64, b = color % 32, tip = bytes[at + 7] }
+        facing = bytes[9], flags = bytes[10] }
+    local slots = {}
+    for s = 0, SLOTS - 1 do
+        local function B(k) return bytes[10 + s * SLOT_BYTES + k + 1] end -- byte k of the slot, from 0
+        local slot = { subject = B(0) * 256 + B(1), set = B(2), first = B(3) * 256 + B(4), count = B(5) * 256 + B(6),
+            pins = {} }
+        local text = slot.first == TEXT
+        for i = 0, 2 do
+            local at = 7 + i * 8
+            if not text and i < slot.count then
+                local color = B(at + 5) * 256 + B(at + 6)
+                slot.pins[#slot.pins + 1] = { index = (slot.first + i) % slot.count,
+                    x = (B(at) * 256 + B(at + 1)) / 65535 * 100, y = (B(at + 2) * 256 + B(at + 3)) / 65535 * 100,
+                    icon = B(at + 4) % 64, overlay = math.floor(B(at + 4) / 64),
+                    r = math.floor(color / 2048), g = math.floor(color / 32) % 64, b = color % 32, tip = B(at + 7) }
+            end
         end
+        local chars = {} -- 16 bytes of text, or 40 with the pins' 24 before them
+        for k = text and 7 or 35, 50 do
+            if k < 31 or k > 34 then chars[#chars + 1] = string.char(B(k)) end
+        end
+        slot.tip = { set = slot.set, index = B(31), count = B(32), offset = math.floor(B(33) / 8),
+            last = B(33) % 8 >= 4, stamp = B(34), chunk = table.concat(chars) }
+        for k, v in pairs(got) do slot[k] = v end -- the update's own fields, for the checks
+        slots[#slots + 1] = slot
     end
-    local chars = {}
-    for k = 46, 61 do
-        if bytes[k] == 0 then break end
-        chars[#chars + 1] = string.char(bytes[k])
-    end
-    got.tip = { set = got.set, index = bytes[42], count = bytes[43], part = math.floor(bytes[44] / 16),
-        parts = bytes[44] % 16, stamp = bytes[45], chunk = table.concat(chars) }
+    for k, v in pairs(slots[1]) do if got[k] == nil then got[k] = v end end -- the first slot's, on the update
+    got.slots = slots
     return got
 end
 
--- Ticks until an update about this map comes; returns it decoded.
+-- Ticks until an update with a slot about this map comes; returns that slot.
 local function Next(frame, map, seconds)
     for _ = 1, 400 do
         Tick(frame, seconds or 0.1)
-        local got = Decode(frame)
-        if got.subject == map then return got end
+        for _, slot in ipairs(Decode(frame).slots) do
+            if slot.subject == map then return slot end
+        end
+    end
+end
+
+-- The slots about this map in each update, as they come.
+local function Slots(frame, map)
+    local pending = {}
+    return function()
+        if #pending == 0 then
+            for _ = 1, 400 do
+                Tick(frame, 0.1)
+                for _, slot in ipairs(Decode(frame).slots) do
+                    if slot.subject == map then pending[#pending + 1] = slot end
+                end
+                if #pending > 0 then break end
+            end
+        end
+        return table.remove(pending, 1)
     end
 end
 
 -- Ticks until every pin of this map's current set has come round once; returns them by index.
 local function Collect(frame, map)
     local all, set, count = {}, nil, nil
-    for _ = 1, 400 do
-        local got = Next(frame, map)
-        if set ~= got.set then all, set, count = {}, got.set, got.count end
+    local next = Slots(frame, map)
+    for _ = 1, 2000 do
+        local got = next()
+        if set ~= got.set or count ~= got.count then all, set, count = {}, got.set, got.count end
         for _, pin in ipairs(got.pins) do all[pin.index] = pin end
         local have = 0
         for _ in pairs(all) do have = have + 1 end
@@ -208,21 +337,31 @@ local function Collect(frame, map)
     end
 end
 
+-- Puts one tip's pieces together: 8-byte steps at their places, whole once the piece with its end and every step
+-- before it are in. Returns the text, zeros off the end, or nil.
+local function Piece(pieces, tip)
+    local key = tip.index .. " " .. tip.stamp
+    local got = pieces[key] or { steps = {} }
+    pieces[key] = got
+    for k = 0, #tip.chunk // 8 - 1 do got.steps[tip.offset + k] = tip.chunk:sub(k * 8 + 1, k * 8 + 8) end
+    if tip.last then got.total = math.min(got.total or math.huge, tip.offset + #tip.chunk // 8) end
+    if not got.total then return nil end
+    local whole = {}
+    for s = 0, got.total - 1 do whole[#whole + 1] = got.steps[s] end
+    if #whole == got.total then return (table.concat(whole):gsub("\0+$", "")) end
+end
+
 -- Ticks until every tip of this map's current pin set has come in whole; returns their texts by number.
 local function CollectTips(frame, map)
-    local texts, parts, set = {}, {}, nil
-    for _ = 1, 800 do
-        local tip = Next(frame, map).tip
-        if tip.set ~= set then texts, parts, set = {}, {}, tip.set end
+    local texts, pieces, set = {}, {}, nil
+    local next = Slots(frame, map)
+    for _ = 1, 4000 do
+        local tip = next().tip
+        if tip.set ~= set then texts, pieces, set = {}, {}, tip.set end
         if tip.count == 0 then return texts, tip end
-        local key = tip.index .. " " .. tip.stamp
-        parts[key] = parts[key] or {}
-        parts[key][tip.part] = tip.chunk
-        local whole = {}
-        for p = 0, tip.parts - 1 do whole[#whole + 1] = parts[key][p] end
-        if #whole == tip.parts then texts[tip.index] = table.concat(whole) end
+        texts[tip.index] = Piece(pieces, tip) or texts[tip.index]
         local have = 0
-        for _ in pairs(texts) do have = have + 1 end
+        for i in pairs(texts) do if i < tip.count then have = have + 1 end end
         if have == tip.count then return texts, tip end
     end
 end
@@ -233,7 +372,8 @@ local function Near(a, b, within) return math.abs(a - b) < (within or 1 / 65535)
 local frame = Load({ map = 1429, x = 0.4321, y = 0.2468, facing = math.pi / 2 })
 
 if arg[1] == "--fixture" then
-    -- One strip with Questie on and two pins on the map, for SideMapApp's decoder test.
+    -- One strip with Questie on and two pins on the map, for SideMapApp's decoder test. Its first set is number 1.
+    math.random = function() return 0 end
     world.questie = { questIdFrames = {} }
     _G.QuestieLoader = { ImportModule = function() return world.questie end }
     world.objectives[7] = { { text = "3/10 Kobold Vermin slain" } }
@@ -245,7 +385,7 @@ if arg[1] == "--fixture" then
 end
 
 check("one physical pixel per UI unit at 2160 tall", frame.scale, 768 / 2160)
-check("91 blocks: 4 sync, 4 calibration, 83 data", #frame.textures, 91)
+check("364 blocks: 4 sync, 4 calibration, 356 data", #frame.textures, 364)
 check("first block is white", table.concat(frame.textures[1].rgb, ","), "255,255,255")
 check("calibration starts with black", table.concat(frame.textures[5].rgb, ","), "0,0,0")
 check("calibration ends with white", table.concat(frame.textures[8].rgb, ","), "255,255,255")
@@ -256,7 +396,7 @@ check("nothing sent before a tenth of a second", frame.textures[9].rgb, nil)
 Tick(frame, 0.06)
 local got = Decode(frame)
 check("decodes after a tenth of a second", got ~= nil, true)
-check("strip version", got.version, 5)
+check("strip version", got.version, 7)
 check("map", got.map, 1429)
 check("x", Near(got.x, 0.4321), true)
 check("y", Near(got.y, 0.2468), true)
@@ -324,8 +464,8 @@ check("/sidemap says the app loses you", world.said[#world.said]:find("loses you
 SlashCmdList.SIDEMAP("")
 check("/sidemap again shows it", frame.shown, true)
 SlashCmdList.SIDEMAP("info")
-check("/sidemap info prints the map", world.said[#world.said]:find("map 1429") ~= nil, true)
-check("/sidemap info says Questie is missing", world.said[#world.said]:find("Questie not found") ~= nil, true)
+check("/sidemap info prints the map", world.said[#world.said - 1]:find("map 1429") ~= nil, true)
+check("/sidemap info says Questie is missing", world.said[#world.said - 1]:find("Questie not found") ~= nil, true)
 
 frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, saved = { hidden = true } })
 check("stays hidden after a reload", frame.shown, false)
@@ -399,13 +539,15 @@ check("a 44 byte tip goes in 3 parts", math.ceil(#TipOf(kill) / 16), 3)
 local set = last.set
 world.objectives[7][1].text = "4/10 Kobold Vermin slain"
 local changed
-for _ = 1, 3 do -- the tip being sent finishes first: at most two more parts
+for _ = 1, 2 do -- the tip being sent finishes first
     Tick(frame, 0.6)
-    local got = Decode(frame)
-    if got.subject == 1429 and got.tip.index == kill.tip and got.tip.stamp == 1 then changed = got.tip break end
+    for _, slot in ipairs(Decode(frame).slots) do
+        if slot.subject == 1429 and slot.tip.index == kill.tip and slot.tip.stamp == 1 then changed = slot.tip end
+    end
+    if changed then break end
 end
 check("progress keeps the pin set", Next(frame, 1429).set, set)
-check("the changed tip goes out within 3 updates, with a new stamp", changed ~= nil, true)
+check("the changed tip goes out within 2 updates, with a new stamp", changed ~= nil, true)
 texts = CollectTips(frame, 1429)
 check("the new progress comes through", texts[kill.tip], "Kobold Camp Cleanup\n4/10 Kobold Vermin slain")
 
@@ -423,16 +565,18 @@ for _ = 1, 40 do Tick(frame, 0.1) end -- every map sent once: nothing new anywhe
 local mine = 0
 for _ = 1, 10 do
     Tick(frame, 0.1)
-    if Decode(frame).subject == 1429 then mine = mine + 1 end
+    for _, slot in ipairs(Decode(frame).slots) do
+        if slot.subject == 1429 then mine = mine + 1 end
+    end
 end
-check("with nothing new, your map gets every other update", mine, 5)
+check("with nothing new, your map gets every other slot", mine, 25)
 
 world.map = 1436
 Tick(frame, 0.1)
 got = Decode(frame)
 check("a map you walk into goes first straight away", got.subject, 1436)
 check("Westfall has its one pin", got.count, 1)
-check("a set of one sends it in the first slot only", #got.pins, 1)
+check("a set of one sends that pin once in its slot", #got.pins, 1)
 
 world.map = 1437
 Tick(frame, 0.1)
@@ -445,8 +589,10 @@ world.questie.questIdFrames[33] = nil
 got = nil
 for _ = 1, 40 do
     Tick(frame, 0.1)
-    local update = Decode(frame)
-    if update.subject == 1436 and update.count == 0 then got = update break end
+    for _, slot in ipairs(Decode(frame).slots) do
+        if slot.subject == 1436 and slot.count == 0 then got = slot end
+    end
+    if got then break end
 end
 check("a map whose pins are all gone is told so within 4 seconds", got ~= nil, true)
 
@@ -459,7 +605,7 @@ texts = CollectTips(frame, 1440)
 check("with their tips", texts[0], "Ashenvale Outrunners")
 
 SlashCmdList.SIDEMAP("info")
-check("/sidemap info counts every map's pins", world.said[#world.said]:find("All maps: 9 pins on 2 maps") ~= nil, true)
+check("/sidemap info counts every map's pins", world.said[#world.said - 1]:find("All maps: 9 pins on 2 maps") ~= nil, true)
 
 frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} } })
 for i = 1, 300 do QuestiePin(1000 + i % 3, 1429, i / 4, 50, 1) end
@@ -503,6 +649,21 @@ frame = Load({ map = 1411, x = 0.5, y = 0.5, facing = 0, questie = { questIdFram
     parents = { [1411] = 1414 }, corpse = { [1414] = { 0.45, 0.5 }, [1413] = { 0.6, 0.2 } }, zoneAt = { [1414] = 1413 } })
 all = Collect(frame, 1413)
 check("a corpse in the next zone goes on that zone", all[0] and Near(all[0].y, 20, 0.002), true)
+
+-- A corpse outside a city: the game gives it on the city's map too, off the edge, and it goes on the zone round it
+frame = Load({ map = 1458, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} }, ghost = true,
+    parents = { [1458] = 1420 }, corpse = { [1458] = { 1.004, -0.05 }, [1420] = { 0.6, 0.7 } } })
+all, last = Collect(frame, 1420)
+check("a corpse off the city's map goes on the zone round it", all[0] and Near(all[0].x, 60, 0.002), true)
+all, last = Collect(frame, 1458)
+check("and the city's map still goes out", last ~= nil, true)
+
+-- Any pin off its map's edge is left out, so the rest still go
+frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} } })
+QuestiePin(4030, 1429, 100.4, -5, 1)
+QuestiePin(4031, 1429, 40, 40, 1)
+all, last = Collect(frame, 1429)
+check("a pin off its map's edge is left out, and the rest still go", last and last.count, 1)
 
 -- No place from the game: where you died
 frame = Load({ map = 1413, x = 0.25, y = 0.75, facing = 0, questie = { questIdFrames = {} } })
@@ -614,6 +775,18 @@ world.usedIcons[2] = "Interface\\Addons\\Questie\\Icons\\node.tga"
 for _ = 1, 4 do Tick(frame, 0.6) end
 icons = CollectTips(frame, 65535)
 check("a newly chosen one too", icons[1], "2 node")
+world.usedIcons[2] = nil
+for _ = 1, 4 do Tick(frame, 0.6) end
+local shrunk = Next(frame, 65535).tip
+world.usedIcons[2] = "Interface\\Addons\\Questie\\Icons\\slay.blp"
+for _ = 1, 4 do Tick(frame, 0.6) end
+local regrown
+for _ = 1, 20 do
+    local tip = Next(frame, 65535).tip
+    if tip.index == 2 then regrown = tip break end -- the end again, after the list was two long
+end
+check("a list that shrinks and grows again gives the tip back on its end a new stamp", shrunk.count == 2 and regrown
+    and regrown.stamp ~= 0, true)
 
 -- Blizzard's marker stays out of Questie's way: only for a quest Questie would show but has no pins for
 frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} }, untracked = { [4002] = true } })
@@ -623,6 +796,42 @@ world.onMap[1429] = { { questID = 4002, x = 0.2, y = 0.2 }, { questID = 4003, x 
 all, last = Collect(frame, 1429)
 check("no marker for a quest Questie hides as untracked, or whose pins it hid", last.count, 1)
 check("a quest Questie has nothing for still gets one", all[0] and Near(all[0].x, 40, 0.002), true)
+
+-- Questie's later rules: a quest you hid in Questie, the focused quest's objectives only, untracked turn-ins kept
+frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} },
+    untracked = { [4024] = true, [4025] = true }, complete = { [4023] = true, [4024] = true }, keepsTurnIn = true,
+    questieDb = { char = { hidden = { [4020] = true }, TrackerFocus = 4021 },
+        profile = { hideUnfocusedQuestObjectiveIcons = true } } })
+world.onMap[1429] = { { questID = 4020, x = 0.1, y = 0.1 }, { questID = 4021, x = 0.2, y = 0.2 },
+    { questID = 4022, x = 0.3, y = 0.3 }, { questID = 4023, x = 0.4, y = 0.4 }, { questID = 4024, x = 0.5, y = 0.5 },
+    { questID = 4025, x = 0.6, y = 0.6 } }
+all, last = Collect(frame, 1429)
+local marked = {}
+for _, pin in pairs(all) do marked[#marked + 1] = math.floor(pin.x / 10 + 0.5) end
+table.sort(marked)
+-- 4020 hidden: none. 4021 the focus: yes. 4022 in progress, not the focus: none. 4023 finished: yes, focus or not.
+-- 4024 finished and untracked, its turn-in kept: yes. 4025 untracked, in progress: none.
+check("markers only where Questie's rules would show the quest", table.concat(marked, " "), "2 4 5")
+
+-- Only where the game's map shows quest markers: zones and the like, not a continent or the world
+frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, types = { [1415] = 2, [947] = 1 } })
+world.children = { { mapID = 1429 }, { mapID = 1415 }, { mapID = 947 } }
+world.onMap[1429] = { { questID = 4010, x = 0.2, y = 0.2 }, { questID = 4011, x = 0.3, y = 0.3, isMapIndicatorQuest = true } }
+world.onMap[1415] = { { questID = 4010, x = 0.4, y = 0.6 } }
+world.onMap[947] = { { questID = 4010, x = 0.7, y = 0.6 } }
+all, last = Collect(frame, 1429)
+check("no marker for a map indicator quest", last.count, 1)
+local onContinent, onWorld = 0, 0
+for _ = 1, 400 do -- 40 seconds: full rereads reach the other maps
+    Tick(frame, 0.1)
+    local update = Decode(frame)
+    for _, slot in ipairs(update.slots) do
+        if slot.subject == 1415 then onContinent = onContinent + #slot.pins end
+        if slot.subject == 947 then onWorld = onWorld + #slot.pins end
+    end
+end
+check("no markers on a continent", onContinent, 0)
+check("nor on the world", onWorld, 0)
 
 -- Spots of one objective share its tip; long names are cut between letters
 frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} } })
@@ -646,6 +855,15 @@ frame = Load({ map = 1411, x = 0.5, y = 0.5, facing = 0, questie = { questIdFram
 local player = CollectTips(frame, 65533)
 check("your level is sent", player[0], "level 23")
 check("and your Fishing rank", player[1], "fishing 150")
+check("unexplored land hidden, as the game's map", player[2], nil)
+SlashCmdList.SIDEMAP("unexplored")
+check("/sidemap unexplored is saved", SideMapDB.showUnexplored, true)
+check("/sidemap unexplored says so", world.said[#world.said]:find("shown") ~= nil, true)
+for _ = 1, 4 do Tick(frame, 0.6) end
+check("and the app is told", CollectTips(frame, 65533)[2], "unexplored 1")
+SlashCmdList.SIDEMAP("unexplored")
+for _ = 1, 4 do Tick(frame, 0.6) end
+check("/sidemap unexplored again hides it", CollectTips(frame, 65533)[2], nil)
 local seen = CollectTips(frame, 65532)
 check("a zone's explored pieces, in base 36", seen[0], "1411 3k.3k.cw.x e8.74.6s.0")
 check("a zone with none explored says so", seen[1], "1412")
@@ -658,6 +876,318 @@ check("then read again", CollectTips(frame, 65532)[1], "1412 2s.2s.0.0")
 frame = Load({ map = 1411, x = 0.5, y = 0.5, facing = 0, level = 7 })
 player = CollectTips(frame, 65533)
 check("without Fishing, only the level", (player[0] or "") .. "|" .. tostring(player[1]), "level 7|nil")
+
+-- HandyNotes: the pins of the plugins you have on, as its world map shows them, with their own tooltips
+local function Coord(x, y) return math.floor(x * 10000 + 0.5) * 10000 + math.floor(y * 10000 + 0.5) end
+local BOOK = "Interface\\AddOns\\HandyNotes_ForeverBooks\\media\\ForeverBooks"
+local function Handy(extra)
+    local client = { map = 1411, x = 0.5, y = 0.5, facing = 0, children = { { mapID = 1411 }, { mapID = 1414 } },
+        handy = { plugins = {
+            Books = { asksWhere = true,
+                nodes = { [1411] = { { Coord(0.425, 0.69), nil, BOOK, 1.5 } }, [1414] = { { Coord(0.5, 0.5), 1411, 136065, 1 } } },
+                tips = { [Coord(0.425, 0.69)] = { { "HandyNotes - Forever Books" }, { "Durotar  42.5 / 69.0" }, { " " },
+                    { "Arcanic Systems Manual" }, { "|cffff0000Not collected|r" }, { "Zeppelin to Undercity", "Tirisfal Glades" },
+                    { "   Departs in:", "~4:08" }, { "World map: Shift-left-click to mark collected." },
+                    { "Durotar", "42.5, 69.0" },
+                    { "Neck  ", "|cffa335ee|Hitem:277203::::::::14:1482:::::::::|hScholarly Pendant|h|r (10 books)" },
+                    { " ", "WoW Forever" } } } },
+            Trainers = { frost = { [Coord(0.6, 0.7)] = { art = 136249, aura = true } },
+                nodes = { [1411] = { { Coord(0.6, 0.7), nil, { icon = 4556093, tCoordLeft = 0.107, tCoordRight = 0.131,
+                    tCoordTop = 0.556, tCoordBottom = 0.604, r = 0.75, g = 0.3, b = 1, a = 1 }, 1.25 } } } },
+            Off = { off = true, nodes = { [1411] = { { Coord(0.1, 0.1), nil, 136065, 1 } } } },
+            Far = { nodes = { [1411] = { { Coord(0.9, 0.9), 1414, 136065, 1 } } } }, -- placed far off Durotar's map
+        } } }
+    for k, v in pairs(extra or {}) do client[k] = v end
+    local made = Load(client)
+    for _ = 1, 30 do Tick(made, 0.1) end -- the background read: a map an update, then a few tooltips an update
+    return made
+end
+local function PinAt(pins, count, x, y)
+    for i = 0, count - 1 do
+        if pins[i] and Near(pins[i].x, x, 0.01) and Near(pins[i].y, y, 0.01) then return pins[i] end
+    end
+end
+local function PictureOf(pin, list)
+    return pin and list[pin.icon - 32 + 30 * pin.overlay]
+end
+frame = Handy()
+pictures = CollectTips(frame, 65534)
+all, last = Collect(frame, 1411)
+check("HandyNotes: the pins of the plugins you have on", last.count, 2)
+local book, trainer = PinAt(all, last.count, 42.5, 69), PinAt(all, last.count, 60, 70)
+check("a plain picture: its file, whole, white, at HandyNotes' scale", PictureOf(book, pictures),
+    "h:1.50;" .. BOOK .. ",0.0000,1.0000,0.0000,1.0000,ffffffff,1.00,n")
+check("a Frost plugin's: its glow, the ring HandyNotes draws, and the art round inside", PictureOf(trainer, pictures),
+    "h:1.25;1121272,0.5000,0.7500,0.0000,0.2500,bf4dffe6,1.70,a;4556093,0.1070,0.1310,0.5560,0.6040,bf4dffff,1.00,n;"
+    .. "136249,0.0800,0.9200,0.0800,0.9200,ffffffff,0.74,r")
+texts = CollectTips(frame, 1411)
+check("its tooltip as the plugin writes it, without click hints, the map's place or its header",
+    book and texts[book.tip], "Arcanic Systems Manual\nNot collected\nZeppelin to Undercity: Tirisfal Glades\nDeparts in: ~4:08"
+    .. "\nNeck: Scholarly Pendant (10 books)\nWoW Forever")
+check("a plugin that writes no tooltip: its name", trainer and texts[trainer.tip], "Trainers")
+check("the tooltip isn't left on screen", world.tip.shown, false)
+all, last = Collect(frame, 1414)
+check("a zone's pin a plugin puts on the continent, placed there", last.count == 1 and Near(all[0].x, 60, 0.01)
+    and Near(all[0].y, 50, 0.01), true)
+SlashCmdList.SIDEMAP("info")
+check("/sidemap info counts HandyNotes' pins", world.said[#world.said]:find("HandyNotes: 2 pins here, 3 on 3 maps", 1, true) ~= nil,
+    true)
+HandyNotes.db.profile.enabledPlugins.Off = true
+HandyNotes:UpdatePluginMap("HandyNotes_NotifyUpdate", "Off")
+for _ = 1, 30 do Tick(frame, 0.1) end
+all, last = Collect(frame, 1411)
+check("a plugin switched on in HandyNotes shows", last.count, 3)
+HandyNotes.db.profile.enabled = false
+for _ = 1, 30 do Tick(frame, 0.1) end
+all, last = Collect(frame, 1411)
+check("HandyNotes switched off: none", last.count, 0)
+
+frame = Handy({ tooltipUp = true })
+texts = CollectTips(frame, 1411)
+local shown = {}
+for _, text in pairs(texts) do shown[#shown + 1] = text end
+table.sort(shown)
+check("no tooltip read while yours is up", table.concat(shown, ","), "Books,Trainers")
+world.tip.shown = false
+for _ = 1, 30 do Tick(frame, 0.1) end
+texts = CollectTips(frame, 1411)
+check("then it is", texts[0], "Arcanic Systems Manual\nNot collected\nZeppelin to Undercity: Tirisfal Glades\nDeparts in: ~4:08"
+    .. "\nNeck: Scholarly Pendant (10 books)\nWoW Forever")
+frame = Handy({ combat = true })
+texts = CollectTips(frame, 1411)
+check("nor in combat", texts[0], "Books")
+
+-- A plugin you have on for dungeon doors, or for boats, zeppelins, trams and portals, shows them by its own filters:
+-- the app is told, and leaves SideMap's own off. Without one, SideMap's own.
+local function Told(plugins, enabled)
+    local made = Load({ map = 1411, x = 0.5, y = 0.5, facing = 0, handy = { enabled = enabled, plugins = plugins } })
+    for _ = 1, 30 do Tick(made, 0.1) end
+    local said = {}
+    for _, text in pairs(CollectTips(made, 65533)) do
+        if text == "doors 1" or text == "travel 1" then said[#said + 1] = text end
+    end
+    table.sort(said)
+    return table.concat(said, ",")
+end
+check("no plugin for doors or travel: SideMap's own", Told({ Books = { nodes = {} } }), "")
+check("DungeonRaidLocations on: its doors", Told({ DungeonRaidLocationsForever = { nodes = {} } }), "doors 1")
+check("WoW Forever on: its doors", Told({ WoWForever = { nodes = {} } }), "doors 1")
+check("DungeonRaidLocations off: SideMap's", Told({ DungeonRaidLocationsForever = { off = true, nodes = {} } }), "")
+check("Traveler on: its boats, zeppelins, trams and portals", Told({ Traveler = { nodes = {} } }), "travel 1")
+check("HandyNotes off: SideMap's own", Told({ Traveler = { nodes = {} }, WoWForever = { nodes = {} } }, false), "")
+
+local many = {}
+for i = 1, 35 do many[i] = { Coord(i / 100, 0.5), nil, 140000 + i, 1 } end
+frame = Load({ map = 1411, x = 0.5, y = 0.5, facing = 0, children = { { mapID = 1411 } },
+    handy = { plugins = { Many = { nodes = { [1411] = many } } } } })
+for _ = 1, 30 do Tick(frame, 0.1) end
+pictures = CollectTips(frame, 65534)
+all, last = Collect(frame, 1411)
+local right = 0
+for i = 0, last.count - 1 do
+    if PictureOf(all[i], pictures) == ("h:1.00;%d,0.0000,1.0000,0.0000,1.0000,ffffffff,1.00,n"):format(
+        140000 + math.floor(all[i].x + 0.5)) then right = right + 1 end
+end
+check("past 30 pictures, the overlay bits count thirties", right, 35)
+
+-- Dungeon maps: ForeverDungeonJournal's map of the dungeon you're in (the game has none on Forever), for the app
+local PATCH = "Interface\\AddOns\\ForeverDungeonJournal\\Media\\MapPatches\\TheDeadmines1_s1"
+local JOURNAL = {
+    DUNGEON_MAPS = { ["The Deadmines"] = {
+        floors = {
+            { uiMapID = 291, tiles = "Interface\\WorldMap\\TheDeadmines\\TheDeadmines1_",
+                patches = { { tex = PATCH, x0 = 0.3313, y0 = 0.5898, x1 = 0.3653, y1 = 0.6407 } } },
+            { texture = "Interface\\AddOns\\ForeverDungeonJournal\\Media\\Maps\\TheDeadmines2", texRight = 1002 / 1024,
+                texBottom = 668 / 1024 },
+        },
+        entrance = { floor = 1, x = 0.35308, y = 0.16042, angle = 180 },
+        bosses = { { name = "Rhahk'Zor", floor = 1, x = 0.43, y = 0.5 }, { name = "Edwin VanCleef", floor = 2, x = 0.6, y = 0.2 } },
+    } },
+    CurrentDungeon = function() return world.instance and "The Deadmines" or nil end,
+    SavedMapFloor = function() return 2 end,
+}
+frame = Load({ instance = true, facing = 0, journal = JOURNAL })
+for _ = 1, 8 do Tick(frame, 0.6) end
+local dungeon = CollectTips(frame, 65531)
+check("in a dungeon: its name first", dungeon[0], "dungeon The Deadmines")
+check("the floor the journal's map last showed", dungeon[1], "start 2")
+check("a floor of the game's tiles", dungeon[2], "floor 1 tiles Interface\\WorldMap\\TheDeadmines\\TheDeadmines1_")
+check("the journal's patch on it", dungeon[3], "patch 1 0.3313 0.5898 0.3653 0.6407 1.00 " .. PATCH)
+check("a floor of the journal's own picture, cropped", dungeon[4],
+    "floor 2 picture 0.9785 0.6523 Interface\\AddOns\\ForeverDungeonJournal\\Media\\Maps\\TheDeadmines2")
+check("its bosses on their floors", tostring(dungeon[5]) .. "|" .. tostring(dungeon[6]),
+    "boss 1 0.4300 0.5000 Rhahk'Zor|boss 2 0.6000 0.2000 Edwin VanCleef")
+check("and its entrance", dungeon[7], "entrance 1 0.3531 0.1604")
+check("nothing more", dungeon[8], nil)
+frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, journal = JOURNAL })
+for _ = 1, 8 do Tick(frame, 0.6) end
+check("out of a dungeon: none sent", Slots(frame, 65531)(), nil)
+frame = Load({ instance = true, facing = 0 })
+for _ = 1, 8 do Tick(frame, 0.6) end
+check("without the journal: none sent", Slots(frame, 65531)(), nil)
+
+-- Load speed
+-- Ten updates a second, even when frames don't divide a tenth evenly
+frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0 })
+local sends, lastCounter = 0, nil
+for _ = 1, 600 do -- 10 seconds at 60 frames a second
+    Tick(frame, 1 / 60)
+    local update = Decode(frame)
+    if update and update.counter ~= lastCounter then sends, lastCounter = sends + 1, update.counter end
+end
+check("ten updates a second at 60 frames a second", sends >= 99 and sends <= 101, true)
+
+-- The lists (pictures, icon choices, your level, explored) go ahead of other maps: the app needs them to draw yours
+local function Busy()
+    local client = { map = 1454, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {}, manualFrames = {} },
+        level = 20, children = {}, explored = {} }
+    for m = 1, 8 do
+        client.children[m] = { mapID = 1400 + m }
+        client.explored[1400 + m] = { { textureWidth = 256, textureHeight = 256, offsetX = m, offsetY = m } }
+    end
+    return client
+end
+frame = Load(Busy())
+for m = 1, 8 do
+    for i = 1, 30 do QuestiePin(5000 + m * 100 + i, 1400 + m, i * 3, 50, 1, { title = "A quest with a longish name " .. i }) end
+end
+for i = 1, 20 do TownsfolkPin("Bags", 6000 + i, 1454, i * 4, 40, 200000 + i, "Merchant " .. i .. " (Bags)") end
+local listsDone, otherFirst, pieces, have = {}, nil, { [65534] = {}, [65532] = {} }, { [65534] = {}, [65532] = {} }
+for n = 1, 300 do
+    Tick(frame, 0.1)
+    for _, slot in ipairs(Decode(frame).slots) do
+        local s = slot.subject
+        if pieces[s] and slot.tip.count > 0 then
+            have[s][slot.tip.index] = Piece(pieces[s], slot.tip) or have[s][slot.tip.index]
+            local whole = 0
+            for _ in pairs(have[s]) do whole = whole + 1 end
+            if whole == slot.tip.count and not listsDone[s] then listsDone[s] = n end
+        end
+        if s ~= 1454 and s < 65532 and not otherFirst then otherFirst = n end
+    end
+end
+check("the pictures are in before any other map's pins start", listsDone[65534] and otherFirst
+    and listsDone[65534] <= otherFirst, true)
+check("and the explored pieces", listsDone[65532] and otherFirst and listsDone[65532] <= otherFirst, true)
+
+-- Text where pins would go: a list has no pins, so its slots carry 40 bytes of text
+frame = Load(Busy())
+local slot = Next(frame, 65532)
+check("a list's slot carries 40 bytes of text", slot.first == TEXT and #slot.tip.chunk, 40)
+
+-- A map's tips go 40 bytes at a time once its pins are out
+frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} } })
+for i = 1, 3 do QuestiePin(7000 + i, 1429, i * 10, 50, 6, { title = string.rep("Long quest name " .. i .. " ", 8) }) end
+local forms, nextSlot = {}, Slots(frame, 1429)
+for _ = 1, 5 do forms[#forms + 1] = nextSlot().first == TEXT and "text" or "pins" end
+check("one slot of pins, then text in their place", table.concat(forms, " "), "pins text text text text")
+texts = CollectTips(frame, 1429)
+check("and the tips come through whole", texts[0], string.rep("Long quest name 1 ", 8))
+
+-- Picture numbers stay put: a new picture goes on the end, and the list keeps its set as it grows
+frame = Load({ map = 1454, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {}, manualFrames = {} } })
+TownsfolkPin("Bags", 3314, 1454, 50, 70, 133634, "Urtharo (Weapon Merchant)")
+TownsfolkPin("Meeting Stones", 178884, 1454, 60, 40, "Interface\\AddOns\\Questie\\Icons\\mstone.blp", "Meeting Stone",
+    { spawnType = "object" })
+local before, firstTip = CollectTips(frame, 65534)
+TownsfolkPin("Repair", 3315, 1454, 55, 55, "Interface\\Minimap\\tracking\\repair", "Grunt (Armorer)")
+for _ = 1, 4 do Tick(frame, 0.6) end
+local after, lastTip = CollectTips(frame, 65534)
+check("a new picture leaves the others' numbers alone", after[2] .. " " .. after[3], before[2] .. " " .. before[3])
+check("and goes on the end", after[4], "g:Interface\\Minimap\\tracking\\repair")
+check("the list keeps its set as it grows", lastTip.set, firstTip.set)
+
+-- ... and from one session to the next, so the app's pictures stay right across a reload
+local saved = SideMapDB
+frame = Load({ map = 1454, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {}, manualFrames = {} }, saved = saved })
+TownsfolkPin("Repair", 3315, 1454, 55, 55, "Interface\\Minimap\\tracking\\repair", "Grunt (Armorer)")
+local again = CollectTips(frame, 65534)
+check("picture numbers are kept for the next session", again[4] .. " " .. again[3], after[4] .. " " .. after[3])
+
+-- When all 120 are taken, a new picture takes the number of one no longer in use
+local plenty = {}
+for i = 1, 118 do plenty[i] = { Coord(i / 200, 0.5), nil, 150000 + i, 1 } end
+frame = Load({ map = 1411, x = 0.5, y = 0.5, facing = 0, children = { { mapID = 1411 } },
+    handy = { plugins = { Many = { nodes = { [1411] = plenty } } } } })
+for _ = 1, 8 do Tick(frame, 0.6) end
+local full = CollectTips(frame, 65534)
+local gone = full[119]
+plenty[118] = { Coord(0.9, 0.5), nil, 159999, 1 }
+HandyNotes:UpdatePluginMap("HandyNotes_NotifyUpdate", "Many")
+for _ = 1, 8 do Tick(frame, 0.6) end
+local reused = CollectTips(frame, 65534)
+check("a full list reuses the number of a picture no longer shown", gone ~= reused[119]
+    and reused[119] == "h:1.00;159999,0.0000,1.0000,0.0000,1.0000,ffffffff,1.00,n", true)
+
+-- Each map's sets start at a number of their own, so after a reload the app can't take a new set for one it has
+frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} } })
+local starts = {}
+for m = 1, 5 do QuestiePin(8000 + m, 1430 + m, 50, 50, 6) end
+QuestiePin(8000, 1429, 50, 50, 6)
+for m = 1, 5 do starts[Next(frame, 1430 + m).set] = true end
+local distinct = 0
+for _ in pairs(starts) do distinct = distinct + 1 end
+check("maps' first sets don't all start at the same number", distinct > 1, true)
+
+-- HandyNotes is read several maps an update while time allows, your map first
+local cheap = { [1411] = { { Coord(0.3, 0.3), nil, 136065, 1 } } }
+frame = Load({ map = 1411, x = 0.5, y = 0.5, facing = 0,
+    children = { { mapID = 1415 }, { mapID = 1416 }, { mapID = 1417 }, { mapID = 1418 }, { mapID = 1411 } },
+    handy = { cost = 1, plugins = { One = { nodes = cheap } } } })
+Tick(frame, 0.1)
+SlashCmdList.SIDEMAP("info")
+check("a millisecond a map, 2 an update: two maps an update, your map first",
+    world.said[#world.said]:find("HandyNotes: 1 pins here, 1 on 2 maps read (4 to read)", 1, true) ~= nil, true)
+
+-- Switches: what the app shows from Questie, HandyNotes and OpenMap, each off as if it weren't there
+local function Flag(flags, bit) return math.floor(flags / bit) % 2 == 1 end
+frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} } })
+QuestiePin(7, 1429, 48.9, 36.4, 1, { title = "Kobold Camp Cleanup" })
+world.onMap[1429] = { { questID = 7, x = 0.5, y = 0.5 } }
+all, last = Collect(frame, 1429)
+check("Questie on: its pin and no marker", last.count == 1 and all[0].icon, 1)
+check("OpenMap loaded and on: no flag", Flag(last.flags, 128), false)
+SlashCmdList.SIDEMAP("questie")
+check("/sidemap questie is saved", SideMapDB.noQuestie, true)
+check("and says so", world.said[#world.said]:find("Questie off") ~= nil, true)
+for _ = 1, 4 do Tick(frame, 0.6) end
+all, last = Collect(frame, 1429)
+check("Questie off: Blizzard's marker instead, as without Questie", last.count == 1 and all[0].icon, 62)
+check("and the app is told", Flag(last.flags, 64), true)
+SlashCmdList.SIDEMAP("questie")
+for _ = 1, 4 do Tick(frame, 0.6) end
+all, last = Collect(frame, 1429)
+check("/sidemap questie again: its pins back", all[0].icon, 1)
+SlashCmdList.SIDEMAP("openmap")
+check("/sidemap openmap is saved", SideMapDB.noOpenMap, true)
+Tick(frame, 0.1)
+check("OpenMap off: the app is told to draw the game's map", Flag(Decode(frame).flags, 128), true)
+SlashCmdList.SIDEMAP("openmap")
+Tick(frame, 0.1)
+check("/sidemap openmap again: OpenMap's map", Flag(Decode(frame).flags, 128), false)
+frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, addons = {} })
+Tick(frame, 0.1)
+check("OpenMap not loaded in game: the game's map", Flag(Decode(frame).flags, 128), true)
+
+frame = Handy()
+SlashCmdList.SIDEMAP("handynotes")
+check("/sidemap handynotes is saved", SideMapDB.noHandyNotes, true)
+for _ = 1, 30 do Tick(frame, 0.1) end
+all, last = Collect(frame, 1411)
+check("HandyNotes off: its pins go", last.count, 0)
+SlashCmdList.SIDEMAP("hn")
+for _ = 1, 30 do Tick(frame, 0.1) end
+all, last = Collect(frame, 1411)
+check("/sidemap hn: back", last.count, 2)
+
+frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0 })
+SlashCmdList.SIDEMAP("questy")
+check("a word /sidemap doesn't know leaves the strip on", frame.shown, true)
+check("and lists what it knows", world.said[#world.said]:find("questie", 1, true) ~= nil
+    and world.said[#world.said]:find("openmap", 1, true) ~= nil, true)
+Tick(frame, 0.1)
+SlashCmdList.SIDEMAP(" Info ")
+check("case and spaces don't matter", world.said[#world.said - 1]:find("map 1429") ~= nil, true)
 
 say(failures == 0 and "ALL PASS" or (failures .. " FAILED"))
 os.exit(failures == 0 and 0 or 1)

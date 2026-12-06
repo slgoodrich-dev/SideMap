@@ -4,58 +4,74 @@ Feeds the SideMap app, which draws your map on a side monitor while the game sta
 
 ## Use
 
-The addon draws a thin strip of colored blocks along the top edge, in the top left corner, ten times a second. The SideMap app (`SideMapApp`, Windows) reads the strip off the screen and draws the map with your arrow, Questie's pins on every map, and the quest each pin belongs to when you hover it. Nothing goes from the app back into the game.
+The addon draws a strip of colored blocks along the top edge of the screen (1,456 x 4 px, from the top left), ten times a second. The app reads it off the screen. Nothing goes back into the game.
 
-- `/sidemap` hides or shows the strip. While it's hidden, the app loses you.
-- `/sidemap info` prints what the strip is sending: map, position, facing, flags, your map's pins and tips, and how many pins there are on how many maps.
+- `/sidemap`: strip on or off. Off, the app loses you.
+- `/sidemap info`: what the strip is sending.
+- `/sidemap unexplored`: the app shows unexplored land too, shaded. Game's map only; OpenMap has its own setting.
+- `/sidemap questie`, `/sidemap handynotes` (or `hn`), `/sidemap openmap`: switch each off in the app, as if it weren't installed. On by default.
 
-Alt+Z doesn't hide the strip.
+Settings are saved for the account. Alt+Z doesn't hide the strip.
+
+## What it pins
+
+- Questie's pins as its world map shows them, townsfolk included, with your icon choices.
+- Blizzard's quest marker where Questie has no pin for a quest, by Questie's hide rules. With Questie off, for every quest.
+- HandyNotes: the plugins you have on in HandyNotes, with their tooltips.
+- Flight points (gray until learned), your map pin, your corpse.
 
 ## What the strip sends
 
-91 blocks, each 4x4 physical pixels (364 px across):
+364 blocks of 4x4 px: 4 sync (white, black, white, black), 4 grays (0, 85, 170, 255), then 356 data blocks at 2 bits per color channel, 267 bytes:
 
-- 4 sync blocks: white, black, white, black.
-- 4 calibration grays: 0, 85, 170, 255.
-- 83 data blocks, 2 bits per color channel. They carry 62 bytes, plus 2 zero bits:
-  - version (5)
-  - a counter
-  - your map ID (2 bytes)
-  - x and y (2 bytes each, 0 to 65535)
-  - facing (256ths of a turn)
-  - flags
-  - the map this update's pins are on (2 bytes): yours or any other
-  - that map's pin set number, index of the first pin here (2 bytes), pins in the set (2 bytes)
-  - three pins, 8 bytes each: x (2), y (2), Questie's icon number with the overlay in the top 2 bits, color as 5-6-5 bits, tip number
-  - tip header: tip number, tips in the set, part number and part count (4 bits each), stamp
-  - 16 bytes of tip text, UTF-8, the last part padded with zeros
-  - a Fletcher-style checksum
+| Byte | |
+|---|---|
+| 0 | version (7) |
+| 1 | counter |
+| 2-3 | your map |
+| 4-7 | x, y (0 to 65535) |
+| 8 | facing, in 256ths of a turn |
+| 9 | flags: 1 combat, 2 dead, 4 instance, 8 no position, 16 position hidden, 32 no facing, 64 no Questie, 128 no OpenMap |
+| 10-264 | five slots of 51 bytes |
+| 265-266 | Fletcher checksum, both sums |
 
-Every map Questie has pins on gets its own pin set, so the app can show other zones too. Each update is about one map: your map while it has something new (a new set, a changed tip), then any other map with something new, one at a time; with nothing new anywhere, your map every other update and the other maps in turn. A map you walk into is sent whole again first.
+Each slot is about one map:
 
-The pins go round three at a time, so your map's 60 pins take 2 seconds to arrive, and every map's pins come within a minute or two. Your map's pins are reread every half second, every map's every 2 seconds. Blizzard's markers on other maps are asked for 4 maps at a time. A map whose pins are all gone gets an empty set, so the app clears it.
+| Byte | |
+|---|---|
+| 0-1 | map |
+| 2 | pin set: random at load, +1 when the pins change |
+| 3-4 | first pin's index; 65535: text in place of pins |
+| 5-6 | pins in the set, up to 1,000 |
+| 7-30 | three pins of 8 bytes (x, y, icon with overlay in the top 2 bits, color 5-6-5, tip number), or 24 bytes of text |
+| 31-34 | tip number, tips in the set (up to 255), where the piece starts (a multiple of 8, +4 if it holds the end), stamp |
+| 35-50 | 16 bytes of text |
 
-A map carries up to 1000 pins and 255 tips. The Barrens alone has over 255 pins: two loot objectives there have about 100 spots each. Over 1000, the busiest objectives are thinned evenly through their spots, so no quest loses its pins. Over 255 tips, the quests past the 255th by key lose theirs.
+Order: your map's pins and changed tips, then the lists below, then your map's other tips, then other maps with something new. Then your map every other slot and the rest in turn.
 
-Each pin points at a tip: its quest's name, then a line break and its progress line for an objective, like "1/10 Boar Meat". The progress line is the game's own, or Questie's count and description when the game has none. All the spots of one objective share a tip. Tips go 16 bytes per update, round and round; when one changes, it goes next, with a new stamp. So progress reaches the app within a second, and after a zone change a busy map's tips take 5 to 10 seconds. A tip is at most 240 bytes, cut between letters.
+Icons: 1-24 Questie's, 31 your corpse, 32-61 a picture (number: icon - 32 + 30 x overlay), 62 and 63 Blizzard's marker, unfinished and finished. Questie's overlay: 1 bag, 2 cog.
 
-Flags: 1 in combat, 2 dead, 4 in an instance, 8 no position, 16 position hidden by the game, 32 no facing, 64 Questie not found.
+A tip is a quest and its progress, a HandyNotes tooltip, or a name. At most 240 bytes.
 
-Pin icons are Questie's `ICON_TYPE` numbers (1-24). 31 is your corpse while you're a ghost: where the game says it is, on your map or one that holds it (then on the zone at that spot), or else where you died. Picture pins (32-61) also carry the flight points the game lists on each map (C_TaxiMap.GetTaxiNodesForMap; your faction's and the neutral ones, gray when not learned) and your map pin (C_Map.GetUserWaypoint), with the game's atlas pictures: the one the game names for each flight point (`flightmaster` when it names none), as EllesmereUI's Map Markers draws them, and `waypoint-mappin-untracked`. Test points ("zz" names) and points off the map are left out. A flight point the game itself calls undiscovered is unlearned too. Learned is what this character's flight masters have listed (TAXIMAP_OPENED; kept in SideMapCharDB): Forever's own "undiscovered" flag lists every flight point as found, as OpenMap found. 32-61 are Questie's townsfolk pins (the vendors, trainers and so on switched on in Questie's map menu, from `QuestieMap.manualFrames`), each with picture number n - 32. Those pictures go out like the icon choices, under map number 65534, one tip each in order: `q:<name>` from Questie's Icons folder, `g:<path>` a game texture, `f:<id>` a game file. Up to 30 pictures; a townsfolk tip is the name, then the role ("Doras", "Wind Rider Master"). 62 and 63 are Blizzard's marker for an unfinished and a finished quest. Blizzard's marker goes only where Questie has no pins for the quest on that map, shown or hidden, and only for a quest Questie shows at all: with Questie's "Hide icons of untracked quests" on, an untracked quest gets no marker either. The addon asks Questie with its own read-only check, `QuestieQuest:ShouldShowQuestNotes`.
+Lists, sent as the tips of a map with no pins:
 
-Your Questie options can swap the picture for each kind of pin (dots for objectives, say). The addon reads Questie's choices (`Questie.usedIcons`) on each full reread and sends them as if they were a map's tips, under map number 65535: one tip per pin type, `<type> <file>`, like `1 node`. Only pictures from Questie's Icons folder are sent; for any other the app keeps the default. Overlays: 1 a bag (started by an item), 2 a cog (started by an object).
+- 65535: Questie's icon choices, `<type> <file>`.
+- 65534: pictures by number: `q:` Questie icon, `g:` game texture, `f:` file ID, `a:` atlas, `h:` HandyNotes picture. Numbers never change; kept in SideMapDB.
+- 65533: `level <n>`, `fishing <n>`, `unexplored 1`; `doors 1` and `travel 1` while a HandyNotes plugin you have on shows dungeon doors (DungeonRaidLocations, WoW Forever), or boats, zeppelins, trams and portals (Traveler).
+- 65532: explored pieces, `<map> <w.h.x.y> ...` in base 36.
+- 65531: the dungeon you're in, from ForeverDungeonJournal's map of it: `dungeon <name>`, `start <floor>`, per floor `floor <n> tiles <stem>` (the game's `<stem>1` to `12`) or `floor <n> picture <right> <bottom> <path>`, `patch <n> <x0> <y0> <x1> <y1> <alpha> <path>`, `boss <n> <x> <y> <name>`, `entrance <n> <x> <y>`. Places are shares of the 3:2 floor. Empty out of one.
 
-Two more lists go out the same way on each full reread. Under 65533: your level and Fishing rank, `level 23` and `fishing 150` (none without Fishing; the rank by `C_SkillInfo.GetSkillLineInfoByID(356)`, or the skill lines on older clients), for the app's zone levels and fishing on hover. Under 65532: the pieces of each zone's map you've explored (`C_MapExplorationInfo.GetExploredMapTextures`), one tip a zone, `<map> <piece> ...`, each piece its width, height and place on the zone's art in base 36 (`3k.3k.cw.x` is 128, 128, 464, 33); a zone with none explored is just its number, and a long one runs over several tips. They're read again only when the game says you've explored somewhere (MAP_EXPLORATION_UPDATED). The app shades the rest.
+HandyNotes picture: `h:<scale>;<layer>;...`, each layer `<file>,<left>,<right>,<top>,<bottom>,<rrggbbaa>,<size>,<n|r|a>` (as is, round, glow).
 
 ## Limits
 
-- Inside instances the game gives no position, so the app shows that you're in an instance.
-- The strip has to be visible. Loading screens and full-screen cinematics hide it, and the app marks the map as stale.
-- Colors arrive up to 8 off on Forever, which is why it uses only four levels per channel.
+- No position in instances.
+- The strip has to be visible, and the screen at least 1,456 px wide.
+- Over 1,000 pins on a map, the busiest objectives are thinned. Past 255 tips, the rest lose theirs.
 
 ## Install
 
-Run `install.sh`, then `/reload` in game. It also removes `SideMapProbe`, the strip test's addon, which draws in the same corner.
+Run `install.sh`, then `/reload` in game.
 
 ## Tests
 
