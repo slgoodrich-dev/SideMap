@@ -59,7 +59,7 @@ Lists, sent as the tips of a map with no pins:
 - 65534: pictures by number: `q:` Questie icon, `g:` game texture, `f:` file ID, `a:` atlas, `h:` HandyNotes picture. Numbers never change; kept in SideMapDB.
 - 65533: `level <n>`, `fishing <n>`, `unexplored 1`; `doors 1` and `travel 1` while a HandyNotes plugin you have on shows dungeon doors (DungeonRaidLocations, WoW Forever), or boats, zeppelins, trams and portals (Traveler).
 - 65532: explored pieces, `<map> <w.h.x.y> ...` in base 36.
-- 65531: the dungeon you're in, from ForeverDungeonJournal's map of it: `dungeon <name>`, `start <floor>`, per floor `floor <n> tiles <stem>` (the game's `<stem>1` to `12`) or `floor <n> picture <right> <bottom> <path>`, `patch <n> <x0> <y0> <x1> <y1> <alpha> <path>`, `boss <n> <x> <y> <picture> <name>` (the journal's portrait for it, a path with no ending, or `-` where it only draws one live), `entrance <n> <x> <y>`. Places are shares of the 3:2 floor. Empty out of one.
+- 65531: the dungeon you're in, from ForeverDungeonJournal's map of it: `dungeon <name>`, `start <floor>`, per floor `floor <n> tiles <stem>` (the game's `<stem>1` to `12`) or `floor <n> picture <right> <bottom> <path>`, `patch <n> <x0> <y0> <x1> <y1> <alpha> <path>`, `boss <n> <x> <y> <picture> <name>` (the journal's picture for it, a path without its ending, or `-` if it has none), `entrance <n> <x> <y>`. Places are shares of the 3:2 floor. Empty outside a dungeon.
 
 HandyNotes picture: `h:<scale>;<layer>;...`, each layer `<file>,<left>,<right>,<top>,<bottom>,<rrggbbaa>,<size>,<n|r|a>` (as is, round, glow).
 
@@ -79,12 +79,7 @@ From the addon folder: `lua tests/harness.lua`
 
 ## Release
 
-1. Bump `## Version` in `SideMap.toc`. Commit and push.
-2. Tag it, with what changed as the message, and push the tag: `git tag -a v0.2.0 -m "What changed"`, then `git push origin v0.2.0`.
-
-The Release workflow (`.github/workflows/release.yml`) checks the tag matches the version, runs the tests, zips the addon and publishes a release with the tag's message as its notes. Run it by hand (Actions, Release, Run workflow) to zip without releasing; the zip is kept on the run.
-
-A change to the strip's layout (`VERSION` in `SideMap.lua`) needs a release of both this and the app together, and both notes say to update both.
+See `RELEASING.md`.
 
 ## License
 

@@ -47,9 +47,10 @@ jobs:
 
       - name: Zip
         run: |
-          # everything players need, in a folder named for the addon: not the tests, tools, install.sh or dot files
+          # everything players need, in a folder named for the addon: not the tests, tools, install.sh, RELEASING.md or dot files
           mkdir -p zip/SideMap
-          git ls-files | grep -v -e '^tests/' -e '^tools/' -e '^install\.sh$' -e '^\.' | xargs -I{} cp --parents {} zip/SideMap/
+          git ls-files | grep -v -e '^tests/' -e '^tools/' -e '^install\.sh$' -e '^RELEASING\.md$' -e '^\.' \
+            | xargs -I{} cp --parents {} zip/SideMap/
           (cd zip && zip -q -r "../SideMap-${{ steps.version.outputs.version }}.zip" SideMap)
           unzip -l "SideMap-${{ steps.version.outputs.version }}.zip"
 
