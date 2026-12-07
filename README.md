@@ -1,6 +1,6 @@
 # SideMap
 
-Feeds the SideMap app, which draws your map on a side monitor while the game stays fullscreen. For the WoW: Forever client.
+Feeds the SideMap app (github.com/slgoodrich-dev/SideMapApp), which draws your map on a side monitor while the game stays fullscreen. For the WoW: Forever client.
 
 ## Use
 
@@ -71,7 +71,7 @@ HandyNotes picture: `h:<scale>;<layer>;...`, each layer `<file>,<left>,<right>,<
 
 ## Install
 
-Run `install.sh`, then `/reload` in game.
+Unzip the release into `World of Warcraft\_forever_\Interface\AddOns`. From the repo: run `install.sh`, then `/reload` in game.
 
 ## Tests
 
