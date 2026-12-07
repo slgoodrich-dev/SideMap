@@ -1,0 +1,69 @@
+# Publishes a release when a version tag is pushed (git tag -a v1.2.0 -m "what changed" && git push origin v1.2.0):
+# checks the tag matches the TOC's version, runs the tests, zips the addon and attaches it to a GitHub release whose
+# notes are the tag's message. Run it by hand (Actions > Release > Run workflow) to test and zip without releasing:
+# the zip is kept on the run instead.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Version and notes
+        id: version
+        run: |
+          version=$(sed -n 's/^## Version: *//p' SideMap.toc | tr -d '\r')
+          strip=$(sed -n 's/^local VERSION = \([0-9]*\).*/\1/p' SideMap.lua)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          [ "$GITHUB_REF_TYPE" = tag ] || exit 0
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match ## Version: $version in SideMap.toc"; exit 1
+          fi
+          # (checkout may leave the tag without its message: fetch the tag itself)
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          if [ "$(git cat-file -t "$GITHUB_REF_NAME")" != tag ]; then
+            echo "::error::$GITHUB_REF_NAME has no message for the notes: tag with git tag -a"; exit 1
+          fi
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.md
+          {
+            echo
+            echo "Unzip into \`World of Warcraft\\_forever_\\Interface\\AddOns\`. Draws strip version $strip, for SideMap app releases that read it (https://github.com/slgoodrich-dev/SideMapApp/releases)."
+            echo
+            echo "Not made or approved by Blizzard Entertainment."
+          } >> notes.md
+
+      - name: Test
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q lua5.4
+          lua5.4 tests/harness.lua
+
+      - name: Zip
+        run: |
+          # everything players need, in a folder named for the addon: not the tests, tools, install.sh or dot files
+          mkdir -p zip/SideMap
+          git ls-files | grep -v -e '^tests/' -e '^tools/' -e '^install\.sh$' -e '^\.' | xargs -I{} cp --parents {} zip/SideMap/
+          (cd zip && zip -q -r "../SideMap-${{ steps.version.outputs.version }}.zip" SideMap)
+          unzip -l "SideMap-${{ steps.version.outputs.version }}.zip"
+
+      - name: Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" "SideMap-${{ steps.version.outputs.version }}.zip"
+          --verify-tag --title "SideMap ${{ steps.version.outputs.version }}" --notes-file notes.md
+
+      - name: Keep the zip
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: SideMap-${{ steps.version.outputs.version }}
+          path: SideMap-*.zip

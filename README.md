@@ -77,6 +77,15 @@ Unzip the release into `World of Warcraft\_forever_\Interface\AddOns`. From the 
 
 From the addon folder: `lua tests/harness.lua`
 
+## Release
+
+1. Bump `## Version` in `SideMap.toc`. Commit and push.
+2. Tag it, with what changed as the message, and push the tag: `git tag -a v0.2.0 -m "What changed"`, then `git push origin v0.2.0`.
+
+The Release workflow (`.github/workflows/release.yml`) checks the tag matches the version, runs the tests, zips the addon and publishes a release with the tag's message as its notes. Run it by hand (Actions, Release, Run workflow) to zip without releasing; the zip is kept on the run.
+
+A change to the strip's layout (`VERSION` in `SideMap.lua`) needs a release of both this and the app together, and both notes say to update both.
+
 ## License
 
 MIT
