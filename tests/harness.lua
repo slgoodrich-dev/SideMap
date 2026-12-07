@@ -396,7 +396,7 @@ check("nothing sent before a tenth of a second", frame.textures[9].rgb, nil)
 Tick(frame, 0.06)
 local got = Decode(frame)
 check("decodes after a tenth of a second", got ~= nil, true)
-check("strip version", got.version, 7)
+check("strip version", got.version, 8)
 check("map", got.map, 1429)
 check("x", Near(got.x, 0.4321), true)
 check("y", Near(got.y, 0.2468), true)
@@ -1001,11 +1001,20 @@ local JOURNAL = {
                 texBottom = 668 / 1024 },
         },
         entrance = { floor = 1, x = 0.35308, y = 0.16042, angle = 180 },
-        bosses = { { name = "Rhahk'Zor", floor = 1, x = 0.43, y = 0.5 }, { name = "Edwin VanCleef", floor = 2, x = 0.6, y = 0.2 } },
+        bosses = { { name = "Rhahk'Zor", floor = 1, x = 0.43, y = 0.5 }, { name = "Edwin VanCleef", floor = 2, x = 0.6, y = 0.2 },
+            { name = "Cookie", x = 0.7, y = 0.7 }, { name = "Mr. Smite", x = 0.2, y = 0.3 },
+            { name = "Sneed", npcID = 643, x = 0.5, y = 0.6 } },
     } },
+    -- Its bosses' looks, and the portraits it ships for some
+    DB = { ["The Deadmines"] = { bosses = { { name = "Rhahk'Zor", npcID = 644 }, { name = "Edwin VanCleef", displayID = 2029 },
+        { name = "Cookie", customIcon = "Interface\\AddOns\\ForeverDungeonJournal\\Media\\CookiePortrait.tga" },
+        { name = "Mr. Smite", npcID = 646 } } } },
+    STATIC_DISPLAY_IDS = { [643] = 7124, [644] = 7314, [646] = 9999 },
+    BAKED_PORTRAITS = { [7124] = true, [7314] = true, [2029] = 2 },
     CurrentDungeon = function() return world.instance and "The Deadmines" or nil end,
     SavedMapFloor = function() return 2 end,
 }
+local PORTRAITS = "Interface\\AddOns\\ForeverDungeonJournal\\Media\\Portraits\\"
 frame = Load({ instance = true, facing = 0, journal = JOURNAL })
 for _ = 1, 8 do Tick(frame, 0.6) end
 local dungeon = CollectTips(frame, 65531)
@@ -1015,10 +1024,15 @@ check("a floor of the game's tiles", dungeon[2], "floor 1 tiles Interface\\World
 check("the journal's patch on it", dungeon[3], "patch 1 0.3313 0.5898 0.3653 0.6407 1.00 " .. PATCH)
 check("a floor of the journal's own picture, cropped", dungeon[4],
     "floor 2 picture 0.9785 0.6523 Interface\\AddOns\\ForeverDungeonJournal\\Media\\Maps\\TheDeadmines2")
-check("its bosses on their floors", tostring(dungeon[5]) .. "|" .. tostring(dungeon[6]),
-    "boss 1 0.4300 0.5000 Rhahk'Zor|boss 2 0.6000 0.2000 Edwin VanCleef")
-check("and its entrance", dungeon[7], "entrance 1 0.3531 0.1604")
-check("nothing more", dungeon[8], nil)
+check("its bosses on their floors, each with the portrait the journal ships for its look",
+    tostring(dungeon[5]) .. "|" .. tostring(dungeon[6]),
+    "boss 1 0.4300 0.5000 " .. PORTRAITS .. "7314 Rhahk'Zor|boss 2 0.6000 0.2000 " .. PORTRAITS .. "128\\2029 Edwin VanCleef")
+check("or its own icon, the ending left off", dungeon[7],
+    "boss 1 0.7000 0.7000 Interface\\AddOns\\ForeverDungeonJournal\\Media\\CookiePortrait Cookie")
+check("none for a look it only draws live", dungeon[8], "boss 1 0.2000 0.3000 - Mr. Smite")
+check("a boss of the map's alone, by its npc", dungeon[9], "boss 1 0.5000 0.6000 " .. PORTRAITS .. "7124 Sneed")
+check("and its entrance", dungeon[10], "entrance 1 0.3531 0.1604")
+check("nothing more", dungeon[11], nil)
 frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, journal = JOURNAL })
 for _ = 1, 8 do Tick(frame, 0.6) end
 check("out of a dungeon: none sent", Slots(frame, 65531)(), nil)

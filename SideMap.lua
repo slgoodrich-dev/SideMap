@@ -32,7 +32,7 @@ local PLAYER = 65533 -- nor this: your level and Fishing rank, for the app's zon
 local EXPLORED = 65532 -- nor this: the pieces of each zone's map you've explored, for the app to shade the rest
 local DUNGEON = 65531 -- nor this: the dungeon you're in, from ForeverDungeonJournal's map of it
 local SPECIAL = { [ICONS] = true, [PICTURES] = true, [PLAYER] = true, [EXPLORED] = true, [DUNGEON] = true }
-local VERSION = 7 -- the strip's layout, so the app can tell when it's talking to an addon it doesn't know
+local VERSION = 8 -- the strip's layout, so the app can tell when it's talking to an addon it doesn't know
 local LEVELS = { 0, 85, 170, 255 } -- 2 bits per color channel: colors arrive up to 8 off on Forever, these survive it
 local SYNC = { { 255, 255, 255 }, { 0, 0, 0 }, { 255, 255, 255 }, { 0, 0, 0 } } -- the app finds the strip by this
 local CALIBRATION = { { 0, 0, 0 }, { 85, 85, 85 }, { 170, 170, 170 }, { 255, 255, 255 } } -- the app reads data against these as they arrive
@@ -510,6 +510,28 @@ end
 -- cropped) with the journal's patches on it, then the bosses and the entrance, all placed by fractions of the 3:2 map.
 -- Empty out of one, and without the journal.
 local function Fraction(v) return type(v) == "number" and v >= 0 and v <= 1 end
+
+-- A boss's picture as the journal's map pins it (its SetBossPortrait): the boss's own icon, or the portrait the journal
+-- ships for its look (BakedPortraits.lua), the bigger one where there is one. "-" for a look it only draws live, from
+-- the model, which the app can't. A path as the app takes it: no ending, no spaces.
+local PORTRAITS = "Interface\\AddOns\\ForeverDungeonJournal\\Media\\Portraits\\"
+local function BossPicture(fdj, dungeon, boss)
+    local record = { npcID = boss.npcID }
+    local list = type(fdj.DB) == "table" and type(fdj.DB[dungeon]) == "table" and fdj.DB[dungeon].bosses
+    for _, b in ipairs(type(list) == "table" and list or {}) do
+        if type(b) == "table" and b.name == boss.name then record = b break end
+    end
+    if type(record.customIcon) == "string" and not record.customIcon:find(" ") then
+        return (record.customIcon:gsub("%.%a+$", ""))
+    end
+    local npc = record.npcID or record.portraitNpcID
+    local look = tonumber(record.displayID)
+        or type(fdj.STATIC_DISPLAY_IDS) == "table" and npc and tonumber(fdj.STATIC_DISPLAY_IDS[npc])
+    local baked = look and type(fdj.BAKED_PORTRAITS) == "table" and fdj.BAKED_PORTRAITS[look]
+    if not baked then return "-" end
+    return PORTRAITS .. (baked == 2 and "128\\" or "") .. look
+end
+
 local function DungeonTips()
     local fdj = _G.ForeverDungeonJournal_NS
     if not IsInInstance() or type(fdj) ~= "table" or type(fdj.CurrentDungeon) ~= "function"
@@ -540,8 +562,8 @@ local function DungeonTips()
     end
     for _, boss in ipairs(type(data.bosses) == "table" and data.bosses or {}) do
         if type(boss) == "table" and type(boss.name) == "string" and Fraction(boss.x) and Fraction(boss.y) then
-            tips[#tips + 1] = Cut(("boss %d %.4f %.4f %s"):format(tonumber(boss.floor) or 1, boss.x, boss.y,
-                Plain(boss.name)), TIP_MOST)
+            tips[#tips + 1] = Cut(("boss %d %.4f %.4f %s %s"):format(tonumber(boss.floor) or 1, boss.x, boss.y,
+                BossPicture(fdj, name, boss), Plain(boss.name)), TIP_MOST)
         end
     end
     local door = data.entrance
