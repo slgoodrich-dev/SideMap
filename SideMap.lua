@@ -188,6 +188,10 @@ local charDb -- SideMapCharDB: flights = { [flight point's name] = true } this c
 local MAP_PIN_PICTURE = "a:waypoint-mappin-untracked"
 local FLIGHT_PICTURE = "a:flightmaster"
 local LEARNED = { CURRENT = true, REACHABLE = true, UNREACHABLE = true } -- a flight master's kinds of learned node
+-- Flight points the game lists that no character can learn (its TaxiNodes give them no character bit): Eastern
+-- Plaguelands' four towers. And Nighthaven's, for druids only.
+local UNLEARNABLE = { [84] = true, [85] = true, [86] = true, [87] = true }
+local DRUIDS_ONLY = { [62] = true, [63] = true }
 local pictures = { list = {}, number = {} } -- the picture pins' pictures, in number order (SideMapDB.pictures), and
                                             -- each one's number
 
@@ -935,9 +939,12 @@ local function ReadAll(playerMap, full)
 
     -- Flight points: your faction's and the neutral ones. Learned is what this character's flight masters have
     -- listed (the game's own "undiscovered" can't be trusted on Forever: OpenMap found it lists every one as found);
-    -- before any flight master has been opened, none is marked unlearned.
+    -- before any flight master has been opened, none is marked unlearned. Not the ones no character can learn, nor a
+    -- druid's for anyone else.
     local okFaction, faction = pcall(UnitFactionGroup, "player")
     local mine = okFaction and ({ Horde = 1, Alliance = 2 })[faction] or nil
+    local okClass, _, class = pcall(UnitClass, "player")
+    local druid = okClass and class == "DRUID"
     local flights = charDb and charDb.flights or {}
     for map, nodes in pairs(taxis) do
         if full or map == playerMap then
@@ -947,7 +954,8 @@ local function ReadAll(playerMap, full)
                 local name = Plain(node.name)
                 local n = pictures.number[FlightPicture(node)]
                 if x and n and name ~= "" and not name:find("^zz") and x >= 0 and x <= 1 and y >= 0 and y <= 1
-                    and (side == 0 or mine == nil or side == mine) then
+                    and (side == 0 or mine == nil or side == mine) and not UNLEARNABLE[node.nodeID]
+                    and (druid or not DRUIDS_ONLY[node.nodeID]) then
                     local learned = node.isUndiscovered ~= true and (next(flights) == nil or flights[name] == true)
                     local shade = learned and 1 or 0.45
                     Add(For(map), PictureSpot(n, { x = x * 100, y = y * 100, r = shade, g = shade, b = shade }),

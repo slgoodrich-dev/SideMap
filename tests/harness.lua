@@ -133,6 +133,7 @@ local function Load(client)
     _G.SideMapDB = world.saved
     _G.SideMapCharDB = world.charSaved
     _G.UnitFactionGroup = function() return world.faction or "Horde" end
+    _G.UnitClass = function() return "Class", world.class or "WARRIOR", 1 end
     _G.C_TaxiMap = { GetTaxiNodesForMap = function(map) return world.taxis and world.taxis[map] or {} end }
     _G.NumTaxiNodes = function() return #(world.taxiMap or {}) end
     _G.TaxiNodeName = function(i) return world.taxiMap[i][1] end
@@ -721,11 +722,13 @@ frame = Load({ map = 1413, x = 0.5, y = 0.5, facing = 0, questie = { questIdFram
         { nodeID = 99, name = "Alliance Camp, The Barrens", position = { x = 0.3, y = 0.3 }, faction = 2 },
         { nodeID = 98, name = "zzOLD Test, The Barrens", position = { x = 0.4, y = 0.4 }, faction = 0 },
         { nodeID = 97, name = "Off the Map", position = { x = 1.4, y = 0.4 }, faction = 0 },
+        { nodeID = 84, name = "Plaguewood Tower, Eastern Plaguelands", position = { x = 0.6, y = 0.6 }, faction = 0 },
+        { nodeID = 63, name = "Nighthaven, Moonglade", position = { x = 0.7, y = 0.7 }, faction = 1 },
     } } })
 pictures = CollectTips(frame, 65534)
 all, last = Collect(frame, 1413)
-check("your faction's flight points and the neutral ones, not the other side's, a test one or one off the map",
-    last.count, 2)
+check("your faction's flight points and the neutral ones, not the other side's, a test one, one off the map, "
+    .. "one nobody can learn or a druid's", last.count, 2)
 texts = CollectTips(frame, 1413)
 local crossroads
 for i = 0, last.count - 1 do if Near(all[i].x, 51.6, 0.01) then crossroads = all[i] end end
@@ -748,6 +751,10 @@ all, last = Collect(frame, 1413)
 local ratchet
 for i = 0, last.count - 1 do if Near(all[i].x, 63.1, 0.01) then ratchet = all[i] end end
 check("and drawn gray", ratchet and ratchet.r, 14)
+frame = Load({ map = 1413, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} }, faction = "Horde",
+    class = "DRUID", taxis = world.taxis })
+all, last = Collect(frame, 1413)
+check("a druid's for a druid", last.count, 3)
 
 -- Your map pin
 frame = Load({ map = 1413, x = 0.5, y = 0.5, facing = 0, questie = { questIdFrames = {} },
@@ -1033,6 +1040,13 @@ check("none for a look it only draws live", dungeon[8], "boss 1 0.2000 0.3000 - 
 check("a boss of the map's alone, by its npc", dungeon[9], "boss 1 0.5000 0.6000 " .. PORTRAITS .. "7124 Sneed")
 check("and its entrance", dungeon[10], "entrance 1 0.3531 0.1604")
 check("nothing more", dungeon[11], nil)
+world.instance, world.map, world.x, world.y = false, 1429, 0.5, 0.5
+local left, emptied = Slots(frame, 65531), false
+for _ = 1, 50 do
+    local slot = left()
+    if slot and slot.tip.count == 0 then emptied = true break end
+end
+check("out of it again: the list goes out empty", emptied, true)
 frame = Load({ map = 1429, x = 0.5, y = 0.5, facing = 0, journal = JOURNAL })
 for _ = 1, 8 do Tick(frame, 0.6) end
 check("out of a dungeon: none sent", Slots(frame, 65531)(), nil)
